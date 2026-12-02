@@ -12,6 +12,7 @@ Baseline commit: `815a6616b227c3a6373180c0528d19a96296a62b`.
 | `tools-list.json` | Complete canonical `mirror` catalog. | `207626aaf96b21f2849547f91abe4c4c64fb4fc2fbb798b8a42a4b639504d444` | `RUSTWRIGHT_UPDATE_TOOL_CATALOG=1 cargo test --manifest-path mcp/Cargo.toml --locked catalog_matches_archived_bytes` |
 | `union-legacy-surfaces.json` | Baseline decoded outputs used to prove the canonical profile changes the intended snapshot, console, and network surfaces. | `93022b7a449042e922b1dc3514edae7de0bf3e4ba844206dd50f984a2e1cd04d` | `LEGACY_FIXTURE_DIR="$(mktemp -d)"; git archive 815a6616b227c3a6373180c0528d19a96296a62b | tar -x -C "$LEGACY_FIXTURE_DIR"; node mcp/tests/fixtures/derive_union_legacy_surfaces.js "$LEGACY_FIXTURE_DIR"` |
 | `rustwright-union-console.js` | Authored, content-addressed external-script fixture for the union corpus. Each console emission occupies its own stable source line. | `c16e1a852f660177de3071e65592840d0ac88a27355a5845e5caa1404f97af33` | Authored fixture; update deliberately and recalculate with `shasum -a 256 mcp/tests/fixtures/rustwright-union-console.js`. |
+| `snapshot_answers.json` | Delivered answers for the five snapshot fixture pages (`tiny`, `small`, `forms`, `synthetic-labels`, `heavy`) plus a post-action answer on `heavy`, captured over stdio from the pristine binary at `49e1fac`. Each case holds the real `ResponseShape` (`units`, head, truncation marker and index, page digest, result prefix), the JSON-RPC id it was answered under, and the answer bytes the shipped code delivered at three budgets (9 KiB/200 lines, 4096 bytes/200 lines, 9 KiB/60 lines). Captured with a one-time, uncommitted `RUX_DUMP_SHAPE` hook in `production_tool_result`; the fixture is frozen from that point and the answering path is never allowed to regenerate it. | `9e859d464c901309793942d13914b5298ace2f1ab5e7514d36a64cea946914ac` | One-time capture; see the row text. Recapturing requires reinstating the dump hook on a build of the commit whose answers are being frozen. |
 
 After a catalog refresh, run the same test command again without its
 `RUSTWRIGHT_UPDATE_*` variable. After any recapture, verify the recorded digest
@@ -21,6 +22,7 @@ with:
 shasum -a 256 agent/src/snapshot_legacy.js \
   mcp/tests/fixtures/tools-list.json \
   mcp/tests/fixtures/union-legacy-surfaces.json \
+  mcp/tests/fixtures/snapshot_answers.json \
   mcp/tests/fixtures/rustwright-union-console.js
 ```
 
