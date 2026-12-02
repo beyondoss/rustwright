@@ -114,7 +114,11 @@
   // such lists (253 µs per button at 5,005 buttons), which exhausts the
   // construction budget and returns a silently partial tree. `label.control` is
   // the same association without the NodeList: labels whose control is this
-  // element, in tree order.
+  // element, in tree order. This index covers the document tree only, which is
+  // every element the walk can reach: it descends `childNodes` from the root
+  // and never enters a shadow tree. `el.labels` answers from the label's own
+  // tree scope, so a walker extended across shadow boundaries must build this
+  // per root instead — a document-wide index would silently drop shadow labels.
   const labelsByControl = new Map();
   for (const label of document.querySelectorAll('label')) {
     const control = label.control;
