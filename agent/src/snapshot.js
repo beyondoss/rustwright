@@ -109,6 +109,19 @@
     .map((child) => cleanText(child.nodeValue))
     .filter(Boolean)
     .join(' ');
+  // Reading `el.labels` per labelable element constructs a live LabelsNodeList,
+  // and Blink's live-list invalidation bookkeeping is quadratic in the number of
+  // such lists (253 µs per button at 5,005 buttons), which exhausts the
+  // construction budget and returns a silently partial tree. `label.control` is
+  // the same association without the NodeList: labels whose control is this
+  // element, in tree order.
+  const labelsByControl = new Map();
+  for (const label of document.querySelectorAll('label')) {
+    const control = label.control;
+    if (!control) continue;
+    const labels = labelsByControl.get(control);
+    if (labels) labels.push(label); else labelsByControl.set(control, [label]);
+  }
   const nameOf = (el) => {
     if (containsSensitiveNode(el)) return { value: '', source: 'masked' };
     const labelled = el.getAttribute('aria-labelledby');
@@ -123,11 +136,12 @@
     }
     const ariaLabel = el.getAttribute('aria-label');
     if (ariaLabel) return { value: ariaLabel, source: 'semantic' };
-    if (el.labels && el.labels.length) {
-      if (Array.from(el.labels).some(
+    const labels = labelsByControl.get(el);
+    if (labels) {
+      if (labels.some(
         (label) => containsSensitiveNode(label) || hasSensitiveDescendant(label),
       )) return { value: '', source: 'masked' };
-      return { value: cleanText(el.labels[0].textContent), source: 'semantic' };
+      return { value: cleanText(labels[0].textContent), source: 'semantic' };
     }
     const direct = el.getAttribute('alt') || el.getAttribute('title')
       || el.getAttribute('placeholder');

@@ -1,0 +1,44 @@
+<!doctype html>
+<html><head><title>synthetic labels</title></head>
+<body>
+<main id="labels">
+  <label for="for-after" id="l-for-after">For label, control after</label>
+  <input id="for-after" name="for-after">
+  <div><input id="for-before" name="for-before"><label for="for-before" id="l-for-before">For label, control before</label></div>
+
+  <label id="l-multi-1">Wrapped multi</label>
+  <label for="multi" id="l-multi-2">For multi</label>
+  <input id="multi" name="multi">
+  <div><label for="multi" id="l-multi-3">For multi, later in tree</label></div>
+
+  <label id="l-nested-outer">Outer <label id="l-nested-inner">inner <input id="nested" name="nested"></label></label>
+
+  <label for="missing-control" id="l-dangling">Dangling for</label>
+  <div id="not-labelable">Not labelable</div>
+  <label for="not-labelable" id="l-for-div">For a non-labelable element</label>
+  <label for="" id="l-empty-for">Empty for <input id="empty-for" name="empty-for"></label>
+  <label id="l-empty">Label with no control at all</label>
+
+  <label for="hidden-input" id="l-hidden">Hidden input</label>
+  <input type="hidden" id="hidden-input" name="hidden">
+
+  <label id="l-first-labelable">Wrapped with div first <div>text</div><input id="deep" name="deep"></label>
+
+  <label id="l-two-controls">Two controls <input id="two-a" name="two-a"><input id="two-b" name="two-b"></label>
+
+  <label for="dup" id="l-dup-1">Duplicate id, first label</label>
+  <input id="dup" name="dup-first">
+  <input id="dup" name="dup-second">
+  <label for="dup" id="l-dup-2">Duplicate id, second label</label>
+
+  <label for="spaced" id="l-spaced">  Spaced   label
+    text  </label>
+  <input id="spaced" name="spaced">
+</main>
+<template><label for="for-after" id="l-template">Template label</label></template>
+<div id="shadow-host"></div>
+<script>
+  const shadow = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+  shadow.innerHTML = '<label for="shadow-input" id="l-shadow">Shadow label</label><input id="shadow-input" name="shadow-input">';
+</script>
+</body></html>
