@@ -462,6 +462,12 @@ const CDP_EVENT_LOG_MAX_ENTRY_BYTES: usize = 64 * 1024;
 const CDP_EVENT_LOG_IDLE_MAX_BYTES: usize = 1024 * 1024;
 const CDP_EVENT_LOG_IDLE_MAX_ENTRIES: usize = 1024;
 const NETWORK_REQUEST_IDLE_MAX_ENTRIES: usize = 1024;
+/// Longest an idle trim may be deferred while a catch-up replay is in flight.
+///
+/// The deferral keeps the trim from racing the replay that refills the same
+/// stores; the cap means a page that never stops producing events cannot stay
+/// above the idle watermark forever.
+const CDP_TRIM_DEFERRAL_MAX: Duration = Duration::from_secs(2);
 const CDP_RETAINED_STRING_MAX_BYTES: usize = 8 * 1024;
 const CDP_RETAINED_ARRAY_MAX_ITEMS: usize = 128;
 const CDP_DIAGNOSTIC_TRAFFIC_LIMIT: usize = 32;
@@ -3534,6 +3540,7 @@ mod tests {
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
+                trim_deferral_deadline: Mutex::new(None),
                 native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
             }),
         };
@@ -5345,6 +5352,7 @@ multiline-compatible = """4.5.6"""
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
+                trim_deferral_deadline: Mutex::new(None),
                 native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
             }),
         };
@@ -5507,6 +5515,7 @@ multiline-compatible = """4.5.6"""
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
+                trim_deferral_deadline: Mutex::new(None),
                 native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
             }),
         };
@@ -6202,6 +6211,7 @@ multiline-compatible = """4.5.6"""
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
+                trim_deferral_deadline: Mutex::new(None),
                 native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
@@ -9340,6 +9350,7 @@ multiline-compatible = """4.5.6"""
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
+            trim_deferral_deadline: Mutex::new(None),
             native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
@@ -10007,6 +10018,7 @@ multiline-compatible = """4.5.6"""
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
+                trim_deferral_deadline: Mutex::new(None),
                 native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
@@ -11524,6 +11536,7 @@ multiline-compatible = """4.5.6"""
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
+            trim_deferral_deadline: Mutex::new(None),
             native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
@@ -23251,6 +23264,128 @@ return this.dataset.mainWorldOverride === "observed";
         ]
     }
 
+    /// Fill the harness page's log and console ring past the idle watermarks.
+    fn fill_retained_history(harness: &NavigationTestHarness, total: usize) {
+        for index in 0..total {
+            let payload = harness
+                .event_log
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(json!({
+                    "sessionId": "page-session",
+                    "method": "Runtime.consoleAPICalled",
+                    "params": {"type": "log", "args": [{"type": "string", "value": format!("line {index}")}]}
+                }));
+            record_page_observation_event(&harness.page, &payload);
+        }
+    }
+
+    fn retained_event_count(harness: &NavigationTestHarness) -> usize {
+        harness
+            .event_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .events
+            .len()
+    }
+
+    fn retained_console_count(harness: &NavigationTestHarness) -> usize {
+        harness
+            .page
+            .console_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .records
+            .len()
+    }
+
+    #[test]
+    fn idle_trim_defers_while_a_catch_up_replay_is_in_flight() {
+        let harness = navigation_test_harness(64);
+        warm_main_frame_cache(&harness.page);
+        harness
+            .page
+            .console_capture
+            .requested
+            .store(true, Ordering::SeqCst);
+        let total = CDP_EVENT_LOG_IDLE_MAX_ENTRIES + 64;
+        fill_retained_history(&harness, total);
+        assert_eq!(retained_event_count(&harness), total);
+        let cursor = harness
+            .event_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cursor();
+
+        // The listener is still replaying: it has observed everything except
+        // the tail of what the log holds.
+        harness
+            .page
+            .observation_event_cursor
+            .store(cursor.saturating_sub(1), Ordering::SeqCst);
+        harness.page.trim_retained_memory();
+        assert_eq!(
+            retained_event_count(&harness),
+            total,
+            "the event log must not be trimmed under an in-flight catch-up replay"
+        );
+        assert_eq!(
+            retained_console_count(&harness),
+            NATIVE_CONSOLE_RECORD_CAPACITY,
+            "the console ring must not be trimmed under an in-flight catch-up replay"
+        );
+
+        // The replay finishes; the next tool call trims.
+        harness
+            .page
+            .observation_event_cursor
+            .store(cursor, Ordering::SeqCst);
+        harness.page.trim_retained_memory();
+        assert_eq!(
+            retained_event_count(&harness),
+            CDP_EVENT_LOG_IDLE_MAX_ENTRIES,
+            "the trim must run once the catch-up replay is done"
+        );
+        assert_eq!(
+            retained_console_count(&harness),
+            NATIVE_CONSOLE_IDLE_MAX_ENTRIES
+        );
+    }
+
+    #[test]
+    fn idle_trim_deferral_is_capped_so_it_cannot_last_forever() {
+        let harness = navigation_test_harness(64);
+        warm_main_frame_cache(&harness.page);
+        let total = CDP_EVENT_LOG_IDLE_MAX_ENTRIES + 64;
+        fill_retained_history(&harness, total);
+        let cursor = harness
+            .event_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cursor();
+        // A catch-up that never finishes.
+        harness
+            .page
+            .observation_event_cursor
+            .store(cursor.saturating_sub(1), Ordering::SeqCst);
+        harness.page.trim_retained_memory();
+        assert_eq!(retained_event_count(&harness), total);
+
+        // The deferral cap elapses while the catch-up is still behind.
+        *harness
+            .page
+            .trim_deferral_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Instant::now().checked_sub(CDP_TRIM_DEFERRAL_MAX);
+        harness.page.trim_retained_memory();
+        assert_eq!(
+            retained_event_count(&harness),
+            CDP_EVENT_LOG_IDLE_MAX_ENTRIES,
+            "the deferral must be capped so it cannot hold retained memory forever"
+        );
+    }
+
     #[test]
     fn shared_retained_view_is_never_lossy() {
         for (label, event, shares) in event_path_fixtures() {
@@ -29641,6 +29776,8 @@ struct PageInner {
     console_capture: ConsoleCaptureState,
     console_replay_until_event_cursor: Mutex<HashMap<String, u64>>,
     observation_event_cursor: AtomicU64,
+    /// Deadline for a deferred idle trim; `None` when no deferral is open.
+    trim_deferral_deadline: Mutex<Option<Instant>>,
     native_network_records: Mutex<NativeNetworkRecordStore>,
     event_stream_start_cursor: u64,
     background_override_active: Arc<AtomicBool>,
@@ -29901,8 +30038,14 @@ impl PageInner {
 
     /// Soft-trim page-owned retained stores and the shared CDP event log back
     /// toward idle watermarks without closing the page or disabling retention.
+    ///
+    /// Deferred while a catch-up replay is in flight: see
+    /// [`Self::defer_idle_trim_for_catch_up`].
     fn trim_retained_memory(&self) {
         if self.lifecycle.is_closing_or_closed() || self.target_closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.defer_idle_trim_for_catch_up() {
             return;
         }
         let retention_gate = self.browser.client.retention_gate();
@@ -29927,6 +30070,48 @@ impl PageInner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .trim_retained_idle();
+    }
+
+    /// True when the idle trim must wait for a catch-up replay.
+    ///
+    /// The trim evicts retained events and console records that the page's
+    /// listener may still be replaying. Whichever of the two lands second
+    /// decides what a later read sees, so trimming under an in-flight replay
+    /// makes the answer depend on how fast the replay happened to run —
+    /// measured on the pristine build as three runs with three different
+    /// console answers. Waiting until the listener has observed every event the
+    /// log holds makes the outcome deterministic.
+    ///
+    /// The wait is capped by [`CDP_TRIM_DEFERRAL_MAX`], so a page whose event
+    /// rate keeps the listener permanently behind still returns to the idle
+    /// watermark, at worst one trim per cap.
+    fn defer_idle_trim_for_catch_up(&self) -> bool {
+        let catch_up_in_flight = self.observation_event_cursor.load(Ordering::SeqCst)
+            < self.browser.client.event_cursor()
+            || !self
+                .console_replay_until_event_cursor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty();
+        let mut deadline = self
+            .trim_deferral_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !catch_up_in_flight {
+            *deadline = None;
+            return false;
+        }
+        match *deadline {
+            Some(at) if Instant::now() >= at => {
+                *deadline = None;
+                false
+            }
+            Some(_) => true,
+            None => {
+                *deadline = Instant::now().checked_add(CDP_TRIM_DEFERRAL_MAX);
+                true
+            }
+        }
     }
 
     fn close_in_background(&self) {
@@ -46030,6 +46215,7 @@ impl RustwrightNavigationHarness {
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
+            trim_deferral_deadline: Mutex::new(None),
             native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
@@ -50222,6 +50408,7 @@ async fn attach_existing_page_unregistered(
                 console_capture: ConsoleCaptureState::default(),
                 console_replay_until_event_cursor: Mutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(event_stream_start_cursor),
+                trim_deferral_deadline: Mutex::new(None),
                 native_network_records: Mutex::new(NativeNetworkRecordStore::new(
                     browser.next_native_network_index.load(Ordering::SeqCst),
                 )),
@@ -52929,6 +53116,7 @@ mod native_console_record_tests {
             console_capture: ConsoleCaptureState::default(),
             console_replay_until_event_cursor: Mutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
+            trim_deferral_deadline: Mutex::new(None),
             native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
