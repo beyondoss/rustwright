@@ -3161,7 +3161,7 @@ mod tests {
     struct InputCdpPeer {
         write_rx: mpsc::UnboundedReceiver<CdpOutgoing>,
         pending: CdpPendingMap,
-        events: broadcast::Sender<Value>,
+        events: broadcast::Sender<Arc<Value>>,
         event_log: Arc<Mutex<CdpEventLog>>,
         fill_value: Option<String>,
         fill_guard_key: Option<String>,
@@ -11304,7 +11304,7 @@ multiline-compatible = """4.5.6"""
         page: Arc<PageInner>,
         write_rx: mpsc::UnboundedReceiver<CdpOutgoing>,
         pending: CdpPendingMap,
-        events: broadcast::Sender<Value>,
+        events: broadcast::Sender<Arc<Value>>,
         event_log: Arc<Mutex<CdpEventLog>>,
     }
 
@@ -22478,14 +22478,14 @@ return this.dataset.mainWorldOverride === "observed";
         let (mut receiver, event_cursor) = client.subscribe_with_cursor();
         let events = harness.events;
         events
-            .send(json!({
+            .send(Arc::new(json!({
                 "sessionId": "page-session",
                 "method": "Page.navigatedWithinDocument",
                 "params": {
                     "frameId": "frame-1",
                     "url": "https://example.test/app#second"
                 }
-            }))
+            })))
             .expect("queue same-document navigation");
 
         let response = wait_for_navigation(
@@ -23098,6 +23098,307 @@ return this.dataset.mainWorldOverride === "observed";
             .action_dispatch_receipts
             .is_empty());
     }
+
+    /// The retained view is built from the live event by `push`; this reproduces
+    /// that construction without the size bookkeeping so a test can compare it
+    /// with the event the live path used.
+    fn compacted_retained_view(mut event: Value) -> Value {
+        let detached = detach_retained_heavy_payloads(&mut event);
+        let mut retained = event.clone();
+        seed_retained_heavy_payloads(&mut retained, &detached);
+        compact_retained_cdp_event(retained).0
+    }
+
+    /// `(label, event, the retained view is the event itself)`.
+    ///
+    /// The third field is written down here rather than derived from the
+    /// predicate under test, so a mutant that flips the predicate fails these
+    /// tests instead of silently agreeing with them.
+    fn event_path_fixtures() -> Vec<(&'static str, Value, bool)> {
+        vec![
+            (
+                "console log with mixed args",
+                json!({
+                    "sessionId": "page-session",
+                    "method": "Runtime.consoleAPICalled",
+                    "params": {
+                        "type": "log",
+                        "executionContextId": 3,
+                        "timestamp": 1700000000.25,
+                        "args": [
+                            {"type": "string", "value": "line 7"},
+                            {"type": "number", "value": 14},
+                            {"type": "object", "description": "Object", "objectId": "{\"injectedScriptId\":1,\"id\":9}"}
+                        ],
+                        "stackTrace": {"callFrames": [{"url": "file:///fixture/app.js", "lineNumber": 1, "columnNumber": 3}]}
+                    }
+                }),
+                true,
+            ),
+            (
+                "console warning with anonymous wrapper frame",
+                json!({
+                    "sessionId": "page-session",
+                    "method": "Runtime.consoleAPICalled",
+                    "params": {
+                        "type": "warning",
+                        "args": [{"type": "string", "value": "wrapped"}],
+                        "stackTrace": {"callFrames": [
+                            {"url": "", "lineNumber": 169, "columnNumber": 20},
+                            {"url": "file:///fixture/console.js", "lineNumber": 1, "columnNumber": 3}
+                        ]}
+                    }
+                }),
+                true,
+            ),
+            (
+                "console undefined and unserializable args",
+                json!({
+                    "sessionId": "page-session",
+                    "method": "Runtime.consoleAPICalled",
+                    "params": {
+                        "type": "log",
+                        "args": [
+                            {"type": "undefined"},
+                            {"type": "number", "unserializableValue": "NaN"},
+                            {"type": "string", "value": ""}
+                        ]
+                    }
+                }),
+                true,
+            ),
+            (
+                "console string over the retention string budget",
+                json!({
+                    "sessionId": "page-session",
+                    "method": "Runtime.consoleAPICalled",
+                    "params": {
+                        "type": "log",
+                        "args": [{"type": "string", "value": "y".repeat(CDP_RETAINED_STRING_MAX_BYTES + 512)}]
+                    }
+                }),
+                false,
+            ),
+            (
+                "console arg array over the retention item budget",
+                json!({
+                    "sessionId": "page-session",
+                    "method": "Runtime.consoleAPICalled",
+                    "params": {
+                        "type": "log",
+                        "args": [{"type": "object", "value": Value::Array(
+                            (0..(CDP_RETAINED_ARRAY_MAX_ITEMS + 4)).map(|index| json!(index)).collect()
+                        )}]
+                    }
+                }),
+                false,
+            ),
+            (
+                "frame attached",
+                json!({"sessionId": "page-session", "method": "Page.frameAttached",
+                       "params": {"frameId": "child", "parentFrameId": "main-frame"}}),
+                true,
+            ),
+            (
+                "target attached iframe",
+                json!({"method": "Target.attachedToTarget", "params": {
+                    "sessionId": "child-session",
+                    "targetInfo": {"type": "iframe", "targetId": "child", "parentFrameId": "main-frame"}
+                }}),
+                true,
+            ),
+            (
+                "execution context created",
+                json!({"sessionId": "page-session", "method": "Runtime.executionContextCreated",
+                       "params": {"context": {"id": 4, "uniqueId": "ctx-4", "origin": "https://example.test",
+                                              "name": "", "auxData": {"frameId": "main-frame", "isDefault": true, "type": "default"}}}}),
+                true,
+            ),
+            (
+                "network request with a post body",
+                json!({"sessionId": "page-session", "method": "Network.requestWillBeSent", "params": {
+                    "requestId": "req-1", "frameId": "main-frame", "loaderId": "loader-1", "type": "Fetch",
+                    "request": {"url": "https://example.test/api", "method": "POST",
+                                "postData": "p".repeat(CDP_RETAINED_STRING_MAX_BYTES * 2),
+                                "headers": {"Content-Type": "application/json"}}
+                }}),
+                false,
+            ),
+            (
+                "network request without a post body",
+                json!({"sessionId": "page-session", "method": "Network.requestWillBeSent", "params": {
+                    "requestId": "req-2", "frameId": "main-frame", "loaderId": "loader-2", "type": "Document",
+                    "request": {"url": "https://example.test/", "method": "GET",
+                                "headers": {"Accept": "text/html"}}
+                }}),
+                true,
+            ),
+            (
+                "screencast frame",
+                json!({"method": "Page.screencastFrame", "params": {
+                    "sessionId": 7, "data": "a".repeat(4096), "metadata": {"timestamp": 1.0}
+                }}),
+                false,
+            ),
+            (
+                "binding called",
+                json!({"sessionId": "page-session", "method": "Runtime.bindingCalled", "params": {
+                    "name": "__rustwright_action_dispatch",
+                    "payload": json!({"dispatchId": "d-1", "token": "t-1", "result": {"ok": true}}).to_string()
+                }}),
+                true,
+            ),
+        ]
+    }
+
+    #[test]
+    fn shared_retained_view_is_never_lossy() {
+        for (label, event, shares) in event_path_fixtures() {
+            let predicate = shared_retained_event_bytes(&event);
+            assert_eq!(
+                predicate.is_some(),
+                shares,
+                "{label}: the share predicate disagrees with the fixture's declared verdict"
+            );
+            if !shares {
+                assert_ne!(
+                    compacted_retained_view(event.clone()),
+                    event,
+                    "{label}: a lossy fixture no longer exercises a retention transform"
+                );
+                continue;
+            }
+            assert_eq!(
+                compacted_retained_view(event.clone()),
+                event,
+                "{label}: the log shared an event whose retained view compaction would have changed"
+            );
+        }
+    }
+
+    #[test]
+    fn event_log_shares_lossless_events_and_copies_lossy_ones() {
+        let mut log = CdpEventLog::new();
+        for (label, event, shares) in event_path_fixtures() {
+            let live = log.push(event);
+            let retained = log.entries_since(0).pop().expect("retained entry");
+            if shares {
+                assert!(
+                    Arc::ptr_eq(&live, &retained.1),
+                    "{label}: a lossless event must be retained without copying"
+                );
+            } else {
+                assert!(
+                    !Arc::ptr_eq(&live, &retained.1),
+                    "{label}: a lossy event must keep its compacted copy"
+                );
+                assert_eq!(
+                    &*retained.1,
+                    &compacted_retained_view((*live).clone()),
+                    "{label}: the compacted copy must be the retained view"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replayed_console_records_match_the_live_derivation() {
+        let harness = navigation_test_harness(32);
+        warm_main_frame_cache(&harness.page);
+        harness
+            .page
+            .console_capture
+            .requested
+            .store(true, Ordering::SeqCst);
+        let fixtures = event_path_fixtures()
+            .into_iter()
+            .filter(|(_, event, _)| {
+                event.get("method").and_then(Value::as_str) == Some("Runtime.consoleAPICalled")
+            })
+            .collect::<Vec<_>>();
+
+        for (_, event, _) in &fixtures {
+            record_page_observation_event(&harness.page, event);
+        }
+        let live = harness
+            .page
+            .console_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .records
+            .clone();
+        assert_eq!(live.len(), fixtures.len());
+
+        harness
+            .page
+            .console_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_for_close();
+        let mut log = CdpEventLog::new();
+        for (_, event, _) in &fixtures {
+            let payload = log.push(event.clone());
+            record_page_observation_event(&harness.page, &payload);
+        }
+        let replayed = harness
+            .page
+            .console_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .records
+            .clone();
+        assert_eq!(
+            replayed, live,
+            "a replayed log must yield the live console answers"
+        );
+    }
+
+    #[test]
+    fn replay_after_eviction_keeps_console_answers_for_surviving_events() {
+        let harness = navigation_test_harness(32);
+        warm_main_frame_cache(&harness.page);
+        harness
+            .page
+            .console_capture
+            .requested
+            .store(true, Ordering::SeqCst);
+        let mut log = CdpEventLog::new();
+        let total = CDP_EVENT_LOG_IDLE_MAX_ENTRIES + 64;
+        for index in 0..total {
+            log.push(json!({
+                "sessionId": "page-session",
+                "method": "Runtime.consoleAPICalled",
+                "params": {"type": "log", "args": [{"type": "string", "value": format!("line {index}")}]}
+            }));
+        }
+        assert_eq!(log.entries_since(0).len(), total);
+        log.trim_retained_idle();
+        let retained = log.entries_since(0);
+        assert!(
+            retained.len() < total,
+            "idle trim must evict below the soft watermark"
+        );
+        for (_, payload) in &retained {
+            record_page_observation_event(&harness.page, payload);
+        }
+        let replayed = harness
+            .page
+            .console_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .records
+            .clone();
+        assert_eq!(replayed.len(), retained.len());
+        let evicted = total - retained.len();
+        for (index, record) in replayed.iter().enumerate() {
+            assert_eq!(
+                record.text,
+                format!("line {}", index + evicted),
+                "replay must preserve order and content across eviction"
+            );
+        }
+    }
+
     #[test]
     fn cdp_event_log_bounds_retained_payloads_without_changing_live_events() {
         let mut log = CdpEventLog::new();
@@ -26018,7 +26319,7 @@ struct CdpClient {
     write_tx: CdpWriteTx,
     pending: CdpPendingMap,
     outstanding: CdpOutstandingMap,
-    events: broadcast::Sender<Value>,
+    events: broadcast::Sender<Arc<Value>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     retention_gate: Arc<CdpRetentionGate>,
     traffic_log: Arc<Mutex<CdpTrafficLog>>,
@@ -26359,26 +26660,71 @@ fn restore_retained_heavy_payloads(event: &mut Value, detached: DetachedHeavyPay
 fn retained_cdp_event_size(event: &Value) -> usize {
     // Approximate JSON byte cost without re-serializing the Value on the event hot path.
     // Retention caps are soft budgets; exact serde formatting is unnecessary here.
-    estimate_retained_json_size(event)
+    let mut over_budget = false;
+    measure_retained_json_size(event, &mut over_budget)
 }
 
 fn estimate_retained_json_size(value: &Value) -> usize {
+    let mut over_budget = false;
+    measure_retained_json_size(value, &mut over_budget)
+}
+
+/// One walk that both sizes the event and reports whether any value exceeds a
+/// retention truncation budget, so the share decision costs a single pass.
+fn measure_retained_json_size(value: &Value, over_budget: &mut bool) -> usize {
     match value {
         Value::Null => 4,
         Value::Bool(true) => 4,
         Value::Bool(false) => 5,
         Value::Number(number) => number.to_string().len(),
-        Value::String(text) => text.len().saturating_add(2),
-        Value::Array(items) => items
-            .iter()
-            .map(estimate_retained_json_size)
-            .fold(2usize, |acc, size| acc.saturating_add(size).saturating_add(1)),
+        Value::String(text) => {
+            if text.len() > CDP_RETAINED_STRING_MAX_BYTES {
+                *over_budget = true;
+            }
+            text.len().saturating_add(2)
+        }
+        Value::Array(items) => {
+            if items.len() > CDP_RETAINED_ARRAY_MAX_ITEMS {
+                *over_budget = true;
+            }
+            items
+                .iter()
+                .map(|item| measure_retained_json_size(item, over_budget))
+                .fold(2usize, |acc, size| {
+                    acc.saturating_add(size).saturating_add(1)
+                })
+        }
         Value::Object(entries) => entries.iter().fold(2usize, |acc, (key, child)| {
             acc.saturating_add(key.len())
                 .saturating_add(3)
-                .saturating_add(estimate_retained_json_size(child))
+                .saturating_add(measure_retained_json_size(child, over_budget))
         }),
     }
+}
+
+/// The retained view of an event is the event itself unless a retention
+/// transform would change it:
+///
+/// - `Page.screencastFrame` drops the JPEG payload from the retained view;
+/// - `strip_retained_heavy_payloads` / `compact_retained_cdp_value` truncate
+///   every string over [`CDP_RETAINED_STRING_MAX_BYTES`] and every array over
+///   [`CDP_RETAINED_ARRAY_MAX_ITEMS`];
+/// - anything above [`CDP_EVENT_LOG_MAX_ENTRY_BYTES`] is compacted and may be
+///   tombstoned as unreplayable.
+///
+/// Returns the retained byte estimate when the log may share the live event,
+/// and `None` when [`CdpEventLog::push`] must build the compacted copy. The
+/// predicate is conservative — it answers `None` for a few shapes a transform
+/// would leave untouched — so sharing never changes a retained byte.
+fn shared_retained_event_bytes(event: &Value) -> Option<usize> {
+    if event.get("method").and_then(Value::as_str) == Some("Page.screencastFrame")
+        && event.pointer("/params/data").is_some()
+    {
+        return None;
+    }
+    let mut over_budget = false;
+    let size = measure_retained_json_size(event, &mut over_budget);
+    (!over_budget && size <= CDP_EVENT_LOG_MAX_ENTRY_BYTES).then_some(size)
 }
 
 fn retained_object_fields(value: &Value, fields: &[&str]) -> Value {
@@ -26595,7 +26941,10 @@ impl CdpRetentionGate {
 
 struct CdpEventLogEntry {
     sequence: u64,
-    event: Value,
+    /// The retained view of the event. When the retention transforms would not
+    /// change it, this is the very allocation the live fan-out carries, so a
+    /// replay reads each byte the live path read.
+    event: Arc<Value>,
     retained_bytes: usize,
 }
 
@@ -26704,7 +27053,7 @@ impl CdpEventLog {
         self.next_seq
     }
 
-    fn push(&mut self, mut event: Value) -> Value {
+    fn push(&mut self, mut event: Value) -> Arc<Value> {
         let seq = self.next_seq;
         advance_lifetime_counter(&mut self.next_seq);
         if let Some(object) = event.as_object_mut() {
@@ -26713,13 +27062,22 @@ impl CdpEventLog {
                 Value::Number(seq.into()),
             );
         }
-        let (retained_event, retained_bytes) = {
-            let detached = detach_retained_heavy_payloads(&mut event);
-            let mut retained = event.clone();
-            seed_retained_heavy_payloads(&mut retained, &detached);
-            let retained = compact_retained_cdp_event(retained);
-            restore_retained_heavy_payloads(&mut event, detached);
-            retained
+        let (retained_event, live_event, retained_bytes) = match shared_retained_event_bytes(&event)
+        {
+            // The retained view is the event itself: one allocation shared
+            // by the log and the fan-out, so nothing is copied for retention.
+            Some(retained_bytes) => {
+                let shared = Arc::new(event);
+                (Arc::clone(&shared), shared, retained_bytes)
+            }
+            None => {
+                let detached = detach_retained_heavy_payloads(&mut event);
+                let mut retained = event.clone();
+                seed_retained_heavy_payloads(&mut retained, &detached);
+                let (retained, retained_bytes) = compact_retained_cdp_event(retained);
+                restore_retained_heavy_payloads(&mut event, detached);
+                (Arc::new(retained), Arc::new(event), retained_bytes)
+            }
         };
         self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
         self.events.push_back(CdpEventLogEntry {
@@ -26741,7 +27099,7 @@ impl CdpEventLog {
         if oldest_seq != 0 && oldest_seq % 256 == 0 {
             self.prune_console_replay_cutoffs();
         }
-        event
+        live_event
     }
 
     fn register_action_dispatch(
@@ -26812,32 +27170,32 @@ impl CdpEventLog {
         self.prune_console_replay_cutoffs();
     }
 
-    fn entries_since(&self, cursor: u64) -> Vec<(u64, Value)> {
+    fn entries_since(&self, cursor: u64) -> Vec<(u64, Arc<Value>)> {
         self.entries_since_limited(cursor, usize::MAX)
     }
 
-    fn entries_since_limited(&self, cursor: u64, limit: usize) -> Vec<(u64, Value)> {
+    fn entries_since_limited(&self, cursor: u64, limit: usize) -> Vec<(u64, Arc<Value>)> {
         let oldest = self.oldest_seq();
         let start = cursor.saturating_sub(oldest) as usize;
         self.events
             .iter()
             .skip(start)
             .take(limit)
-            .map(|entry| (entry.sequence, entry.event.clone()))
+            .map(|entry| (entry.sequence, Arc::clone(&entry.event)))
             .collect()
     }
 
-    fn entries_between(&self, start: u64, end: u64) -> Vec<(u64, Value)> {
+    fn entries_between(&self, start: u64, end: u64) -> Vec<(u64, Arc<Value>)> {
         let oldest = self.oldest_seq();
         let start_index = start.saturating_sub(oldest) as usize;
         self.events
             .iter()
             .skip(start_index)
             .take(end.saturating_sub(start) as usize)
-            .map(|entry| (entry.sequence, entry.event.clone()))
+            .map(|entry| (entry.sequence, Arc::clone(&entry.event)))
             .collect()
     }
-    fn cursor_after_event(&self, cursor: u64, event: &Value) -> u64 {
+    fn cursor_after_event(&self, cursor: u64, event: &Arc<Value>) -> u64 {
         if let Some(sequence) = cdp_event_sequence(event) {
             return sequence
                 .checked_add(1)
@@ -26863,7 +27221,7 @@ fn dispatch_cdp_payload_with_diagnostics(
     mut payload: Value,
     pending: CdpPendingMap,
     outstanding: CdpOutstandingMap,
-    events: broadcast::Sender<Value>,
+    events: broadcast::Sender<Arc<Value>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     traffic_log: Arc<Mutex<CdpTrafficLog>>,
     runtime_state: Arc<Mutex<CdpRuntimeState>>,
@@ -26942,7 +27300,7 @@ fn dispatch_cdp_payload_with_diagnostics(
 fn dispatch_cdp_payload(
     payload: Value,
     pending: CdpPendingMap,
-    events: broadcast::Sender<Value>,
+    events: broadcast::Sender<Arc<Value>>,
     event_log: Arc<Mutex<CdpEventLog>>,
 ) {
     dispatch_cdp_payload_with_diagnostics(
@@ -27605,11 +27963,11 @@ impl CdpClient {
         }))
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<Value> {
+    fn subscribe(&self) -> broadcast::Receiver<Arc<Value>> {
         self.events.subscribe()
     }
 
-    fn subscribe_with_cursor(&self) -> (broadcast::Receiver<Value>, u64) {
+    fn subscribe_with_cursor(&self) -> (broadcast::Receiver<Arc<Value>>, u64) {
         let event_log = self.event_log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let receiver = self.events.subscribe();
         (receiver, event_log.cursor())
@@ -32196,7 +32554,7 @@ struct PyCdpSession {
 #[pyclass(name = "_CdpEventWaiter")]
 struct PyCdpEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     session_id: Option<String>,
     method: String,
 }
@@ -32216,7 +32574,7 @@ struct PyWorker {
 struct PyNetworkEventWaiter {
     browser: Arc<BrowserInner>,
     page: Arc<PageInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     cursor: Mutex<u64>,
     session_id: String,
@@ -32229,7 +32587,7 @@ struct PyNetworkEventWaiter {
 struct PyPageEventStream {
     page: Arc<PageInner>,
     browser: Arc<BrowserInner>,
-    receiver: Arc<Mutex<Option<broadcast::Receiver<Value>>>>,
+    receiver: Arc<Mutex<Option<broadcast::Receiver<Arc<Value>>>>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     cursor: Arc<Mutex<u64>>,
     session_id: String,
@@ -32253,13 +32611,13 @@ struct PageEventStreamState {
 
 #[cfg(feature = "python")]
 struct PageEventStreamLease {
-    receiver: Option<broadcast::Receiver<Value>>,
+    receiver: Option<broadcast::Receiver<Arc<Value>>>,
     state: Option<PageEventStreamState>,
     rollback_state: Option<PageEventStreamState>,
     cursor: u64,
     rollback_cursor: u64,
     delivered: bool,
-    receiver_slot: Arc<Mutex<Option<broadcast::Receiver<Value>>>>,
+    receiver_slot: Arc<Mutex<Option<broadcast::Receiver<Arc<Value>>>>>,
     state_slot: Arc<Mutex<Option<PageEventStreamState>>>,
     cursor_slot: Arc<Mutex<u64>>,
     requests: Arc<Mutex<NetworkRequestStore>>,
@@ -32391,7 +32749,7 @@ impl PageEventStreamState {
     #[cfg(any(test, feature = "python"))]
     fn subscribe_page_event_stream(
         page: &PageInner,
-    ) -> (broadcast::Receiver<Value>, u64, PageEventStreamState) {
+    ) -> (broadcast::Receiver<Arc<Value>>, u64, PageEventStreamState) {
         let client = &page.browser.client;
         let event_log = client.event_log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let receiver = client.events.subscribe();
@@ -32585,7 +32943,7 @@ impl PageEventStreamState {
 #[pyclass(name = "_RouteEventWaiter")]
 struct PyRouteEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     session_id: String,
 }
 
@@ -32593,7 +32951,7 @@ struct PyRouteEventWaiter {
 #[pyclass(name = "_AuthEventWaiter")]
 struct PyAuthEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     session_id: String,
 }
 
@@ -32601,7 +32959,7 @@ struct PyAuthEventWaiter {
 #[pyclass(name = "_DialogEventWaiter")]
 struct PyDialogEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     session_id: String,
 }
 
@@ -32609,7 +32967,7 @@ struct PyDialogEventWaiter {
 #[pyclass(name = "_ConsoleEventWaiter")]
 struct PyConsoleEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     session_id: String,
     event_cursor: Mutex<u64>,
@@ -32623,7 +32981,7 @@ struct PyConsoleEventWaiter {
 #[pyclass(name = "_WebSocketEventWaiter")]
 struct PyWebSocketEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     session_id: String,
     kind: String,
     request_id: Option<String>,
@@ -32633,7 +32991,7 @@ struct PyWebSocketEventWaiter {
 #[pyclass(name = "_BindingEventWaiter")]
 struct PyBindingEventWaiter {
     page: Arc<PageInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     name: String,
 }
 
@@ -32641,7 +32999,7 @@ struct PyBindingEventWaiter {
 #[pyclass(name = "_DownloadEventWaiter")]
 struct PyDownloadEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     active_downloads: Mutex<HashMap<String, Value>>,
     download_path: String,
 }
@@ -32651,14 +33009,14 @@ struct PyDownloadEventWaiter {
 struct PyFileChooserEventWaiter {
     browser: Arc<BrowserInner>,
     page: Arc<PageInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
 }
 
 #[cfg(feature = "python")]
 #[pyclass(name = "_PopupEventWaiter")]
 struct PyPopupEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     opener_target_id: String,
     seen_target_ids: Arc<Mutex<HashSet<String>>>,
 }
@@ -32668,7 +33026,7 @@ struct PyPopupEventWaiter {
 struct PyWorkerEventWaiter {
     browser: Arc<BrowserInner>,
     page: Arc<PageInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     event_cursor: Mutex<u64>,
 }
@@ -32677,7 +33035,7 @@ struct PyWorkerEventWaiter {
 #[pyclass(name = "_WorkerCloseEventWaiter")]
 struct PyWorkerCloseEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     event_cursor: Mutex<u64>,
     target_id: String,
@@ -32688,7 +33046,7 @@ struct PyWorkerCloseEventWaiter {
 #[pyclass(name = "_ServiceWorkerEventWaiter")]
 struct PyServiceWorkerEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     context_id: Option<String>,
 }
 
@@ -32696,7 +33054,7 @@ struct PyServiceWorkerEventWaiter {
 #[pyclass(name = "_BackgroundPageEventWaiter")]
 struct PyBackgroundPageEventWaiter {
     browser: Arc<BrowserInner>,
-    receiver: Mutex<Option<broadcast::Receiver<Value>>>,
+    receiver: Mutex<Option<broadcast::Receiver<Arc<Value>>>>,
     context_id: Option<String>,
 }
 
@@ -34420,7 +34778,7 @@ async fn page_set_checked_actionable_async(
 }
 
 async fn wait_for_drag_intercepted(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     session_id: &str,
     deadline: OperationDeadline,
 ) -> RwResult<Value> {
@@ -34618,7 +34976,7 @@ async fn dispatch_mouse_move_sequence_in_session(
 async fn pointer_action_ordering_barrier(
     client: &CdpClient,
     session_id: &str,
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     deadline: OperationDeadline,
 ) -> RwResult<()> {
     let barrier = client.send(
@@ -34657,7 +35015,7 @@ async fn pointer_action_ordering_barrier(
 async fn settle_after_pointer_action(
     page: &PageInner,
     session_id: &str,
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     deadline: OperationDeadline,
 ) -> RwResult<()> {
     match pointer_action_ordering_barrier(&page.browser.client, session_id, events, deadline).await
@@ -39896,7 +40254,7 @@ async fn ingest_screencast_frame(
 async fn collect_screencast_frames(
     client: Arc<CdpClient>,
     session_id: String,
-    mut events: broadcast::Receiver<Value>,
+    mut events: broadcast::Receiver<Arc<Value>>,
     mut stop_rx: oneshot::Receiver<()>,
 ) -> RwResult<video::FinishedJournal> {
     let mut journal = video::FrameJournal::create()?;
@@ -45614,7 +45972,7 @@ pub struct RustwrightNavigationHarness {
     page: RustwrightPage,
     write_rx: mpsc::UnboundedReceiver<CdpOutgoing>,
     pending: CdpPendingMap,
-    events: broadcast::Sender<Value>,
+    events: broadcast::Sender<Arc<Value>>,
     event_log: Arc<Mutex<CdpEventLog>>,
 }
 
@@ -49439,7 +49797,7 @@ fn is_page_not_attached_error(error: &RwError) -> bool {
 }
 
 async fn wait_for_page_attachment_signal(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     session_id: &str,
     deadline: OperationDeadline,
 ) -> RwResult<()> {
@@ -49468,7 +49826,7 @@ async fn wait_for_page_attachment_signal(
 async fn settle_history_navigation(
     page: &PageInner,
     client: &CdpClient,
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     session_id: &str,
     wait_until: &str,
     deadline: OperationDeadline,
@@ -50998,7 +51356,7 @@ fn start_page_frame_cache_tracking_without_listener(
 
 fn start_page_frame_cache_tracking_with_subscription(
     page: &Arc<PageInner>,
-    events: broadcast::Receiver<Value>,
+    events: broadcast::Receiver<Arc<Value>>,
     event_cursor: u64,
     page_session_id: &str,
 ) {
@@ -51144,7 +51502,7 @@ fn advance_observation_event_cursor(page: &PageInner, cursor: u64) {
 
 fn spawn_page_sequence_gated_event_listener(
     page: Weak<PageInner>,
-    mut events: broadcast::Receiver<Value>,
+    mut events: broadcast::Receiver<Arc<Value>>,
 ) {
     tokio::spawn(async move {
         let Some(initial_page) = page.upgrade() else {
@@ -51201,7 +51559,7 @@ fn spawn_page_sequence_gated_event_listener(
 
 async fn reconcile_page_oopif_events_after_lag(
     page: &Arc<PageInner>,
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     event_cursor: &mut u64,
 ) -> RwResult<()> {
     let (replacement, replay, next_cursor, overflowed) = {
@@ -51766,7 +52124,11 @@ fn reset_page_history_after_unreplayable_locked(page: &PageInner, sequence: u64)
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .mark_all_frame_caches_dirty();
 }
-async fn handle_page_oopif_event(page: Arc<PageInner>, event: Value) {
+async fn handle_page_oopif_event(page: Arc<PageInner>, event: impl Into<Arc<Value>>) {
+    handle_page_oopif_event_shared(page, event.into()).await
+}
+
+async fn handle_page_oopif_event_shared(page: Arc<PageInner>, event: Arc<Value>) {
     if page.lifecycle.is_closing_or_closed()
         || page.target_closed.load(Ordering::SeqCst)
         || !page.browser.client.retention_enabled()
@@ -52307,15 +52669,14 @@ fn record_page_observation_event_with_ownership(
 
 fn native_console_record_from_event(event: &Value) -> Option<RustwrightConsoleRecord> {
     let params = event.get("params")?;
-    let remote_args = params
+    // Convert straight from the borrowed argument list: `console_arg_value`
+    // already returns an owned value, so cloning the array first would copy
+    // every argument twice.
+    let args = params
         .get("args")
         .and_then(Value::as_array)
-        .cloned()
+        .map(|remote_args| remote_args.iter().map(console_arg_value).collect::<Vec<_>>())
         .unwrap_or_default();
-    let args = remote_args
-        .iter()
-        .map(console_arg_value)
-        .collect::<Vec<_>>();
     let text = args
         .iter()
         .map(console_value_text)
@@ -52953,7 +53314,7 @@ struct AcceptedNavigationObservationAtSequence {
 
 #[derive(Debug)]
 struct ReplayedPageObservation {
-    event: Value,
+    event: Arc<Value>,
     owned_session: bool,
 }
 
@@ -55619,7 +55980,7 @@ fn is_executable_file(path: &Path) -> bool {
 
 async fn wait_for_load_state(
     client: &CdpClient,
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     session_id: &str,
     state: &str,
     timeout: Duration,
@@ -56133,7 +56494,7 @@ fn append_ready_page_events(
 const PAGE_EVENT_LOG_SCAN_CHUNK: usize = 256;
 
 async fn wait_for_page_event_batch(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     cursor: &mut u64,
     session_id: &str,
@@ -56275,7 +56636,7 @@ async fn wait_for_page_event_batch(
 }
 
 async fn wait_for_network_event(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     cursor: u64,
     session_id: &str,
@@ -56405,7 +56766,7 @@ async fn wait_for_network_event(
 }
 
 async fn wait_for_route_event(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     session_id: &str,
     timeout: Duration,
 ) -> RwResult<String> {
@@ -56441,7 +56802,7 @@ async fn wait_for_route_event(
 }
 
 async fn wait_for_dialog_event(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     session_id: &str,
     timeout: Duration,
 ) -> RwResult<String> {
@@ -56479,7 +56840,7 @@ async fn wait_for_dialog_event(
 }
 
 async fn wait_for_auth_event(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     session_id: &str,
     timeout: Duration,
 ) -> RwResult<String> {
@@ -56709,7 +57070,7 @@ fn remove_page_worker_session_from_detachment(page: &PageInner, event: &Value) -
 }
 
 async fn process_console_wait_event(
-    event: Value,
+    event: Arc<Value>,
     event_cursor: &mut u64,
     replay_start_cursor: u64,
     event_log: &Arc<Mutex<CdpEventLog>>,
@@ -56858,7 +57219,7 @@ async fn process_console_wait_event(
     ))
 }
 async fn wait_for_console_event(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     browser: Arc<BrowserInner>,
     session_id: &str,
@@ -56982,7 +57343,7 @@ async fn wait_for_console_event(
 }
 
 async fn wait_for_websocket_event(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     session_id: &str,
     kind: &str,
     request_id: Option<&str>,
@@ -57059,7 +57420,7 @@ async fn wait_for_websocket_event(
 }
 
 async fn wait_for_binding_event_for_page(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     page: &Arc<PageInner>,
     name: &str,
     timeout: Duration,
@@ -57096,7 +57457,7 @@ async fn wait_for_binding_event_for_page(
 }
 
 async fn wait_for_download_event(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     download_path: &str,
     active_downloads: &mut HashMap<String, Value>,
     timeout: Duration,
@@ -57158,7 +57519,7 @@ async fn wait_for_download_event(
 }
 
 async fn wait_for_file_chooser_event(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     page: &PageInner,
     timeout: Duration,
 ) -> RwResult<String> {
@@ -57195,7 +57556,7 @@ async fn wait_for_file_chooser_event(
 
 #[cfg(feature = "python")]
 async fn wait_for_popup_page(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     browser: Arc<BrowserInner>,
     opener_target_id: &str,
     seen_target_ids: Arc<Mutex<HashSet<String>>>,
@@ -57257,7 +57618,7 @@ async fn wait_for_popup_page(
 }
 
 async fn wait_for_cdp_event(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     session_id: Option<&str>,
     method: &str,
     timeout: Duration,
@@ -57644,7 +58005,7 @@ fn worker_from_attachment_event(
 
 #[cfg(feature = "python")]
 async fn wait_for_worker(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     mut event_cursor: u64,
     browser: Arc<BrowserInner>,
@@ -57739,7 +58100,7 @@ async fn wait_for_worker(
 
 #[cfg(feature = "python")]
 async fn wait_for_background_page(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     browser: Arc<BrowserInner>,
     context_id: Option<&str>,
     timeout: Duration,
@@ -57790,7 +58151,7 @@ async fn wait_for_background_page(
 
 #[cfg(feature = "python")]
 async fn wait_for_service_worker(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     browser: Arc<BrowserInner>,
     context_id: Option<&str>,
     timeout: Duration,
@@ -57844,7 +58205,7 @@ async fn wait_for_service_worker(
 }
 
 async fn wait_for_worker_close(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     event_log: Arc<Mutex<CdpEventLog>>,
     mut event_cursor: u64,
     target_id: &str,
@@ -58757,7 +59118,7 @@ fn process_navigation_event(
 
 async fn wait_for_navigation(
     client: &CdpClient,
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     event_cursor: u64,
     restore_initiation_cursor: Option<u64>,
     session_id: &str,
@@ -59480,7 +59841,7 @@ fn navigation_response_from_event(
 }
 
 async fn wait_for_event(
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Arc<Value>>,
     session_id: &str,
     methods: &[&str],
     timeout: Duration,
