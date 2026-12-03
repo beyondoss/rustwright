@@ -31,6 +31,9 @@ env:
   # instrumentation ("Runtime and instrumentation version mismatch"). A floating
   # `stable` let that happen between v0.3.7 and v0.3.8; pin it and bump on purpose.
   RUSTWRIGHT_RUST_TOOLCHAIN: "1.100.1"
+  # Newest first; the resolver keeps the first one whose instrumented binary
+  # writes a .profraw against the Xcode clang runtime on the runner.
+  RUSTWRIGHT_PGO_TOOLCHAIN_CANDIDATES: "1.99 1.98 1.97 1.96"
 
 jobs:
   build:
@@ -148,42 +151,56 @@ jobs:
       # Plain musl CLI/MCP builds use cargo-zigbuild alone (no tools/zig-cc).
       # Musl MCP PGO uses musl-gcc: Zig cannot link __llvm_profile_runtime.
 
-      - name: Pin Xcode for the macOS PGO link
-        if: ${{ matrix.pgo && contains(matrix.target, 'apple-darwin') }}
+      - name: Resolve the PGO toolchain
+        if: ${{ matrix.pgo }}
         shell: bash
         run: |
           set -euo pipefail
-          # The instrumented binary links the profiling runtime of the clang that
-          # drives the link, and that runtime's version has to match rustc's
-          # instrumentation. The image default is Apple clang 17, whose runtime this
-          # rustc rejects (training writes no .profraw), so build with an older
-          # Xcode. The PATH-level CC override is unnecessary: `cc` follows
-          # xcode-select, and pinning there keeps the linker driver and the cc-rs
-          # builds on one compiler.
-          pinned=""
-          for version in 16.1 16.0; do
-            if [ -d "/Applications/Xcode_${version}.app" ]; then
-              pinned="/Applications/Xcode_${version}.app"
-              break
+          # rustc's instrumentation and the clang-provided profiling runtime must
+          # carry the same profile raw version, and the two move independently: the
+          # image's clang 17 runtime is version 10, while current stable writes 11.
+          # Probe the candidates against the runtime the build will actually use and
+          # keep the newest one whose instrumented binary writes a .profraw.
+          if [ "$(uname -s)" != "Darwin" ]; then
+            echo "RUSTWRIGHT_PGO_TOOLCHAIN=${RUSTWRIGHT_RUST_TOOLCHAIN}" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          probe_dir="${RUNNER_TEMP}/pgo-probe"
+          mkdir -p "$probe_dir"
+          printf 'fn main() {}\n' > "${probe_dir}/probe.rs"
+          chosen=""
+          for version in ${RUSTWRIGHT_PGO_TOOLCHAIN_CANDIDATES}; do
+            if ! rustup toolchain install "$version" --profile minimal --no-self-update \
+                --component llvm-tools-preview >/dev/null 2>&1; then
+              echo "==> ${version}: install failed"
+              continue
             fi
+            dir="${probe_dir}/${version}"
+            mkdir -p "$dir"
+            if ! rustc "+${version}" -Cprofile-generate="$dir" -o "${dir}/probe" \
+                "${probe_dir}/probe.rs" 2>/dev/null; then
+              echo "==> ${version}: instrumented build failed"
+              continue
+            fi
+            LLVM_PROFILE_FILE="${dir}/probe-%p.profraw" "${dir}/probe" 2>"${dir}/stderr" || true
+            if ! ls "$dir"/*.profraw >/dev/null 2>&1; then
+              echo "==> ${version}: $(head -1 "${dir}/stderr")"
+              continue
+            fi
+            echo "==> ${version}: wrote a .profraw ($(rustc "+${version}" --version))"
+            chosen="$version"
+            break
           done
-          if [ -z "$pinned" ]; then
-            echo "::error::no Xcode 16.x toolchain on this image (looked for 16.1, 16.0)"
-            ls -d /Applications/Xcode*.app || true
+          if [ -z "$chosen" ]; then
+            echo "::error::no candidate toolchain writes a .profraw against this runtime (${RUSTWRIGHT_PGO_TOOLCHAIN_CANDIDATES})"
             exit 1
           fi
-          sudo xcode-select -s "$pinned"
-          echo "pinned ${pinned}"
-          xcode-select -p
-          command -v cc
-          cc --version | head -1
-          xcrun --find clang
+          echo "RUSTWRIGHT_PGO_TOOLCHAIN=${chosen}" >> "$GITHUB_ENV"
 
       - name: Build ${{ matrix.crate }} (${{ matrix.target }})
         shell: bash
         env:
           RUSTWRIGHT_PGO_TARGET: ${{ matrix.target }}
-          RUSTWRIGHT_PGO_TOOLCHAIN: ${{ env.RUSTWRIGHT_RUST_TOOLCHAIN }}
         run: |
           set -euo pipefail
           manifest="${{ matrix.crate }}/Cargo.toml"
