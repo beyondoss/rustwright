@@ -33,6 +33,28 @@ const trackingKey = Symbol.for('rustwright.mcp.sensitiveSnapshot');
 const nativePerformance = global.performance;
 const defaultFixtureLimits = { elements: 50000, nodes: 200000 };
 
+// `directRenderedText` builds a rendered name from the element's own text
+// children. The previous version allocated three arrays per element
+// (`Array.from(childNodes)`, a filter and a map) to produce one string; on the
+// 21.9k-element fixture that cost 8-14 ms of a ~110 ms snapshot (in-page A/B and
+// a 40-round interleaved run). This gate reddens if the arrays come back; the
+// behavioural case below only proves the output text is unchanged.
+{
+  const extractor = snapshotSource.match(/const directRenderedText = \(el\) => \{[\s\S]*?\n  \};/);
+  assert.ok(
+    extractor,
+    'directRenderedText must be a braced loop so the work gate can inspect it',
+  );
+  assert.equal(
+    extractor[0].includes('Array.from'), false,
+    'directRenderedText allocates a childNodes copy again',
+  );
+  assert.equal(
+    /\.(filter|map)\(/.test(extractor[0]), false,
+    'directRenderedText allocates intermediate arrays again',
+  );
+}
+
 class TextNode {
   constructor(value) {
     this.nodeType = 3;
@@ -218,6 +240,17 @@ function runProduction(renderer, body, extra = {}) {
   const result = run(snapshot, el('body', {}, [el('button', {}, ['Hello', ' world'])]));
   assert.match(result.outline, /- text: Hello world/);
   assert.equal((result.outline.match(/- text:/g) || []).length, 1);
+}
+
+// Adjacent text-node values join with one space; empty and whitespace-only text
+// nodes disappear. Exercised through find, the only consumer of a rendered name.
+{
+  const widget = el('div', { role: 'link' }, ['  Alpha  ', '', '   ', 'beta', ' Gamma ']);
+  const found = run(snapshot, el('body', {}, [widget]), {
+    find: { kind: 'text', value: 'alpha beta gamma' },
+  });
+  assert.equal(found.find.totalMatches, 1);
+  assert.match(found.find.matches[0].line, /link "Alpha beta Gamma"/);
 }
 
 // Nameless decorative images disappear, but click-root images survive.
