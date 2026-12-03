@@ -26,6 +26,15 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   MACOSX_DEPLOYMENT_TARGET: "11.0"
+  # Pinned by exact version. A floating `stable` moved rustc's profile
+  # instrumentation to raw version 11 at 1.99, which the runner's clang runtime
+  # (10) rejects; that broke the macOS PGO cell between v0.3.7 and v0.3.8. Pin the
+  # toolchain and bump it on purpose.
+  RUSTWRIGHT_RUST_TOOLCHAIN: "1.100.1"
+  # Apple clang 17's profiling runtime is raw version 10 and rustc 1.99 writes 11;
+  # 1.98 is the newest toolchain that still writes 10 (verified from the profraw
+  # header of 1.95 through 1.99).
+  RUSTWRIGHT_PGO_TOOLCHAIN_DARWIN: "1.98"
 
 jobs:
   build:
@@ -116,7 +125,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUSTWRIGHT_RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
           components: llvm-tools-preview
 
@@ -142,6 +151,26 @@ jobs:
 
       # Plain musl CLI/MCP builds use cargo-zigbuild alone (no tools/zig-cc).
       # Musl MCP PGO uses musl-gcc: Zig cannot link __llvm_profile_runtime.
+
+      - name: Select the PGO toolchain
+        if: ${{ matrix.pgo }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # rustc's instrumentation and the clang-provided profiling runtime carry a
+          # raw version that has to match, and the macOS runner's clang 17 runtime is
+          # 10. rustc 1.99 moved its instrumentation to 11, so the macOS PGO cell
+          # builds with the newest toolchain that still writes 10; Linux PGO keeps
+          # the release toolchain, whose runtime comes from its own sysroot.
+          if [ "$(uname -s)" = "Darwin" ]; then
+            version="${RUSTWRIGHT_PGO_TOOLCHAIN_DARWIN}"
+            rustup toolchain install "$version" --profile minimal --no-self-update \
+              --component llvm-tools-preview
+          else
+            version="${RUSTWRIGHT_RUST_TOOLCHAIN}"
+          fi
+          echo "RUSTWRIGHT_PGO_TOOLCHAIN=${version}" >> "$GITHUB_ENV"
+          rustc "+${version}" --version
 
       - name: Build ${{ matrix.crate }} (${{ matrix.target }})
         shell: bash
