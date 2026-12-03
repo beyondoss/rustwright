@@ -514,6 +514,152 @@ fn normalize_modal(text: &str, recovery: &[ModalRecovery]) -> String {
     }
 }
 
+/// The bytes a piece adds inside the JSON string: serde_json's escape
+/// expansion without the surrounding quotes.
+fn escaped_len(piece: &str) -> usize {
+    json_string_encoded_len(piece) - 2
+}
+
+const fn decimal_len(value: usize) -> usize {
+    let mut digits = 1;
+    let mut rest = value / 10;
+    while rest > 0 {
+        digits += 1;
+        rest /= 10;
+    }
+    digits
+}
+
+/// One output buffer that applies the response budget while the answer is
+/// assembled. `escaped` and `newlines` are the exact costs the wire check
+/// needs, so "does the next line still fit?" costs one line instead of a
+/// rebuild of the whole candidate.
+struct Answer {
+    text: String,
+    escaped: usize,
+    newlines: usize,
+    frame: usize,
+    max_bytes: Option<usize>,
+    max_lines: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct AnswerMark {
+    len: usize,
+    escaped: usize,
+    newlines: usize,
+}
+
+impl Answer {
+    fn new(id: &RequestId, class: ToolClass, budget: ResponseBudget) -> Self {
+        Self {
+            text: String::new(),
+            escaped: 0,
+            newlines: 0,
+            // The envelope without its text payload; measured once per response
+            // instead of once per candidate. `tool_wire` splits the same way.
+            frame: tool_wire_serialized("", id, class),
+            max_bytes: budget.max_bytes,
+            max_lines: budget.max_lines,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.escaped = 0;
+        self.newlines = 0;
+    }
+
+    /// Append bytes verbatim.
+    fn push(&mut self, piece: &str) {
+        self.text.push_str(piece);
+        self.escaped += escaped_len(piece);
+        self.newlines += piece.bytes().filter(|byte| *byte == b'\n').count();
+    }
+
+    /// Append `piece` as a line of its own, separating it with a newline unless
+    /// the buffer is empty. Never leaves a trailing newline.
+    fn push_line(&mut self, piece: &str) {
+        if !self.text.is_empty() {
+            self.push("\n");
+        }
+        self.push(piece);
+    }
+
+    /// Start a `### Section` block separated from the previous content by a
+    /// blank line, including at the start of the buffer.
+    fn push_section(&mut self, heading: &str) {
+        if self.text.is_empty() {
+            self.push("\n\n");
+            self.push(heading);
+        } else {
+            self.push_line("");
+            self.push_line(heading);
+        }
+    }
+
+    fn mark(&self) -> AnswerMark {
+        AnswerMark {
+            len: self.text.len(),
+            escaped: self.escaped,
+            newlines: self.newlines,
+        }
+    }
+
+    fn rollback(&mut self, mark: AnswerMark) {
+        self.text.truncate(mark.len);
+        self.escaped = mark.escaped;
+        self.newlines = mark.newlines;
+    }
+
+    /// `decoded_lines` for the buffered text, maintained incrementally.
+    fn lines(&self) -> usize {
+        if self.text.is_empty() {
+            1
+        } else if self.text.ends_with('\n') {
+            self.newlines
+        } else {
+            self.newlines + 1
+        }
+    }
+
+    fn fits(&self) -> bool {
+        let wire = self.frame + self.escaped;
+        self.max_bytes.is_none_or(|limit| wire <= limit)
+            && self.max_lines.is_none_or(|limit| self.lines() <= limit)
+    }
+
+    /// Whether appending one more line of `piece_escaped` bytes and
+    /// `piece_newlines` internal newlines would still fit, without building it.
+    /// The separator and the line it starts are both counted.
+    fn fits_line(&self, piece_escaped: usize, piece_newlines: usize) -> bool {
+        let separator = usize::from(!self.text.is_empty());
+        let wire = self.frame + self.escaped + separator * 2 + piece_escaped;
+        let newlines = self.newlines + separator + piece_newlines;
+        let lines = if newlines == 0 { 1 } else { newlines + 1 };
+        self.max_bytes.is_none_or(|limit| wire <= limit)
+            && self.max_lines.is_none_or(|limit| lines <= limit)
+    }
+
+    fn finish(self) -> String {
+        self.text
+    }
+}
+
+const SNAPSHOT_NOTICE_TAIL: &str = " snapshot lines omitted. Possible narrower observations: browser_find, browser_get_text with a unique CSS selector, or a targeted browser_snapshot.]";
+
+fn snapshot_notice(omitted: usize) -> String {
+    format!("[{omitted}{SNAPSHOT_NOTICE_TAIL}")
+}
+
+fn snapshot_notice_len(omitted: usize) -> usize {
+    1 + decimal_len(omitted) + SNAPSHOT_NOTICE_TAIL.len()
+}
+
 fn snapshot_parts(snapshot: &SnapshotStructure) -> (Vec<&str>, Vec<&str>) {
     let mut mandatory = Vec::new();
     if let Some(head) = snapshot.head.as_deref() {
@@ -538,32 +684,85 @@ fn snapshot_parts(snapshot: &SnapshotStructure) -> (Vec<&str>, Vec<&str>) {
     (mandatory, optional)
 }
 
-fn build_snapshot_structured(snapshot: &SnapshotStructure, keep: usize) -> String {
-    let (mandatory, optional) = snapshot_parts(snapshot);
-    let kept = keep.min(optional.len());
-    let omitted = optional.len().saturating_sub(kept);
-    let mut output = mandatory.into_iter().map(bounded_field).collect::<Vec<_>>();
-    output.extend(optional.into_iter().take(kept).map(str::to_owned));
-    if omitted > 0 {
-        output.push(format!("[{omitted} snapshot lines omitted. Possible narrower observations: browser_find, browser_get_text with a unique CSS selector, or a targeted browser_snapshot.]"));
-    }
-    output.join("\n")
+/// The snapshot section, split once: the mandatory lines are bounded for the
+/// answer, and every candidate of a search reuses them instead of re-rendering.
+struct SnapshotSections<'a> {
+    mandatory: Vec<String>,
+    optional: Vec<&'a str>,
 }
 
+impl SnapshotSections<'_> {
+    fn new(snapshot: &SnapshotStructure) -> SnapshotSections<'_> {
+        let (mandatory, optional) = snapshot_parts(snapshot);
+        SnapshotSections {
+            mandatory: mandatory.into_iter().map(bounded_field).collect(),
+            optional,
+        }
+    }
+}
+
+/// Append the snapshot section that keeps `keep` optional lines.
+fn append_snapshot(answer: &mut Answer, sections: &SnapshotSections<'_>, keep: usize) {
+    let kept = keep.min(sections.optional.len());
+    let omitted = sections.optional.len().saturating_sub(kept);
+    for line in &sections.mandatory {
+        answer.push_line(line);
+    }
+    for line in sections.optional.iter().take(kept) {
+        answer.push_line(line);
+    }
+    if omitted > 0 {
+        answer.push_line(&snapshot_notice(omitted));
+    }
+}
+
+/// The snapshot answer is assembled under the budget instead of being built at
+/// every candidate length: one buffer, one pass, and only the lines the answer
+/// keeps are ever written.
 fn shape_snapshot_structured(
     snapshot: &SnapshotStructure,
     id: &RequestId,
     class: ToolClass,
     budget: ResponseBudget,
 ) -> Option<String> {
-    let optional = snapshot_parts(snapshot).1.len();
-    maximize_count(
-        optional,
-        |keep| build_snapshot_structured(snapshot, keep),
-        id,
-        class,
-        budget,
-    )
+    let sections = SnapshotSections::new(snapshot);
+    let mut answer = Answer::new(id, class, budget);
+    for line in &sections.mandatory {
+        answer.push_line(line);
+    }
+    // The search this replaced broke out at `keep = 0` when not even the
+    // mandatory lines plus the omission notice fit, and answered with that
+    // candidate whether it fit or not. Answering the same way keeps the delivered
+    // bytes identical on that edge.
+    if !sections.optional.is_empty()
+        && !answer.fits_line(snapshot_notice_len(sections.optional.len()), 0)
+    {
+        answer.push_line(&snapshot_notice(sections.optional.len()));
+        return Some(answer.finish());
+    }
+    let mut kept = 0;
+    while kept < sections.optional.len() {
+        let mark = answer.mark();
+        answer.push_line(sections.optional[kept]);
+        // The omission notice is part of every candidate the search compared,
+        // so the line is only kept when the answer with that notice still fits.
+        let omitted = sections.optional.len() - kept - 1;
+        let fits = if omitted > 0 {
+            answer.fits_line(snapshot_notice_len(omitted), 0)
+        } else {
+            answer.fits()
+        };
+        if !fits {
+            answer.rollback(mark);
+            break;
+        }
+        kept += 1;
+    }
+    let omitted = sections.optional.len() - kept;
+    if omitted > 0 {
+        answer.push_line(&snapshot_notice(omitted));
+    }
+    Some(answer.finish())
 }
 
 fn shape_post_action_structured(
@@ -574,33 +773,25 @@ fn shape_post_action_structured(
     budget: ResponseBudget,
 ) -> Option<String> {
     let result_units = result.lines().collect::<Vec<_>>();
-    let snapshot_count = snapshot_parts(snapshot).1.len();
+    let sections = SnapshotSections::new(snapshot);
     maximize_count(
-        result_units.len().saturating_add(snapshot_count),
-        |keep| {
-            let result_keep = keep.min(result_units.len());
-            let snapshot_keep = keep.saturating_sub(result_units.len());
-            let mut out = result_units
-                .iter()
-                .take(result_keep)
-                .copied()
-                .collect::<Vec<_>>()
-                .join("\n");
-            let omitted = result_units.len().saturating_sub(result_keep);
-            if omitted > 0 {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(&format!("[{omitted} result lines omitted.]"));
-            }
-            format!(
-                "{out}\n\n### Snapshot\n{}",
-                build_snapshot_structured(snapshot, snapshot_keep)
-            )
-        },
+        result_units.len().saturating_add(sections.optional.len()),
         id,
         class,
         budget,
+        |answer, keep| {
+            let result_keep = keep.min(result_units.len());
+            let snapshot_keep = keep.saturating_sub(result_units.len());
+            for line in &result_units[..result_keep] {
+                answer.push_line(line);
+            }
+            let omitted = result_units.len().saturating_sub(result_keep);
+            if omitted > 0 {
+                answer.push_line(&format!("[{omitted} result lines omitted.]"));
+            }
+            answer.push_section("### Snapshot");
+            append_snapshot(answer, &sections, snapshot_keep);
+        },
     )
 }
 
@@ -611,20 +802,20 @@ fn shape_evaluate_structured(
     class: ToolClass,
     budget: ResponseBudget,
 ) -> Option<String> {
-    let snapshot_count = snapshot_parts(snapshot).1.len();
+    let sections = SnapshotSections::new(snapshot);
     maximize_count(
-        value.len().saturating_add(snapshot_count),
-        |keep| {
-            let preview_bytes = utf8_floor(value, keep.min(value.len()));
-            let rendered = serde_json::json!({"truncated": true, "bytes": value.len(), "preview": &value[..preview_bytes]}).to_string();
-            format!(
-                "{rendered}\n\n### Snapshot\n{}",
-                build_snapshot_structured(snapshot, keep.saturating_sub(value.len()))
-            )
-        },
+        value.len().saturating_add(sections.optional.len()),
         id,
         class,
         budget,
+        |answer, keep| {
+            let preview_bytes = utf8_floor(value, keep.min(value.len()));
+            answer.push(
+                &serde_json::json!({"truncated": true, "bytes": value.len(), "preview": &value[..preview_bytes]}).to_string(),
+            );
+            answer.push_section("### Snapshot");
+            append_snapshot(answer, &sections, keep.saturating_sub(value.len()));
+        },
     )
 }
 
@@ -644,54 +835,41 @@ fn shape_tabs_structured(
         .filter(|(index, _)| Some(*index) != tabs.active_index)
         .map(|(_, entry)| entry)
         .collect::<Vec<_>>();
-    let snapshot_optional = snapshot.map_or(0, |value| snapshot_parts(value).1.len());
-    let build = |keep: usize, exact_url: bool| {
+    let sections = snapshot.map(SnapshotSections::new);
+    let snapshot_optional = sections
+        .as_ref()
+        .map_or(0, |sections| sections.optional.len());
+    let build = |answer: &mut Answer, keep: usize, exact_url: bool| {
         let tab_keep = keep.min(optional.len());
-        let mut lines = vec!["### Tabs".to_owned()];
+        answer.push_line("### Tabs");
         if let Some(active) = active {
-            lines.push(render_tab(active));
+            answer.push_line(&render_tab(active));
         }
         if let Some(record) = selected_url_record(tabs, exact_url) {
-            lines.push(record);
+            answer.push_line(&record);
         }
-        lines.extend(
-            optional
-                .iter()
-                .take(tab_keep)
-                .map(|entry| render_tab(entry)),
-        );
+        for entry in optional.iter().take(tab_keep) {
+            answer.push_line(&render_tab(entry));
+        }
         let omitted = optional.len().saturating_sub(tab_keep);
         if omitted > 0 {
-            lines.push(format!("[{omitted} inactive tabs omitted. Selecting the desired index prioritizes an exact URL when it fits the client response ceiling; otherwise the response provides byte length, stable hash, and a bounded preview.]"));
+            answer.push_line(&format!("[{omitted} inactive tabs omitted. Selecting the desired index prioritizes an exact URL when it fits the client response ceiling; otherwise the response provides byte length, stable hash, and a bounded preview.]"));
         }
-        if let Some(snapshot) = snapshot {
-            let snapshot_keep = keep.saturating_sub(optional.len());
-            format!(
-                "{}\n\n### Snapshot\n{}",
-                lines.join("\n"),
-                build_snapshot_structured(snapshot, snapshot_keep)
-            )
-        } else {
-            lines.join("\n")
+        if let Some(sections) = sections.as_ref() {
+            answer.push_section("### Snapshot");
+            append_snapshot(answer, sections, keep.saturating_sub(optional.len()));
         }
     };
-    maximize_count(
-        optional.len().saturating_add(snapshot_optional),
-        |keep| build(keep, true),
-        id,
-        class,
-        budget,
-    )
+    let max = optional.len().saturating_add(snapshot_optional);
+    maximize_count(max, id, class, budget, |answer, keep| {
+        build(answer, keep, true)
+    })
     .filter(|candidate| tool_fits(candidate, id, class, budget))
     .or_else(|| {
         tabs.selected_exact_url.as_ref().and_then(|_| {
-            maximize_count(
-                optional.len().saturating_add(snapshot_optional),
-                |keep| build(keep, false),
-                id,
-                class,
-                budget,
-            )
+            maximize_count(max, id, class, budget, |answer, keep| {
+                build(answer, keep, false)
+            })
         })
     })
     .or_else(|| shape_generic(text, id, class, budget))
@@ -703,37 +881,29 @@ fn shape_find_structured(
     class: ToolClass,
     budget: ResponseBudget,
 ) -> Option<String> {
-    maximize_count(
-        find.blocks.len(),
-        |keep| {
-            let mut out = find
-                .blocks
-                .iter()
-                .take(keep)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let omitted = find
-                .actor_omitted
-                .saturating_add(find.blocks.len().saturating_sub(keep));
-            if omitted > 0 {
-                if !out.is_empty() {
-                    out.push_str("\n\n");
-                }
-                out.push_str(&format!("… {omitted} additional matches truncated (actor and response budget); refine the text or regex query."));
+    maximize_count(find.blocks.len(), id, class, budget, |answer, keep| {
+        for (index, block) in find.blocks.iter().take(keep).enumerate() {
+            if index > 0 {
+                answer.push("\n\n");
             }
-            if let Some(marker) = find.incomplete.as_deref() {
-                if !out.is_empty() {
-                    out.push_str("\n\n");
-                }
-                out.push_str(marker);
+            answer.push(block);
+        }
+        let omitted = find
+            .actor_omitted
+            .saturating_add(find.blocks.len().saturating_sub(keep));
+        if omitted > 0 {
+            if !answer.is_empty() {
+                answer.push("\n\n");
             }
-            out
-        },
-        id,
-        class,
-        budget,
-    )
+            answer.push(&format!("… {omitted} additional matches truncated (actor and response budget); refine the text or regex query."));
+        }
+        if let Some(marker) = find.incomplete.as_deref() {
+            if !answer.is_empty() {
+                answer.push("\n\n");
+            }
+            answer.push(marker);
+        }
+    })
 }
 
 fn render_network(sections: &[NetworkSection], removed: &[bool]) -> String {
@@ -799,34 +969,27 @@ fn shape_network_list(
     class: ToolClass,
     budget: ResponseBudget,
 ) -> Option<String> {
-    maximize_count(
-        entries.len(),
-        |keep| {
-            let mut out = entries
-                .iter()
-                .take(keep)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("\n");
-            let omitted = entries.len() - keep;
-            if omitted > 0 {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(&format!("[{omitted} network entries omitted; use filter or browser_network_request with one index.]"));
+    maximize_count(entries.len(), id, class, budget, |answer, keep| {
+        for (index, entry) in entries.iter().take(keep).enumerate() {
+            if index > 0 {
+                answer.push("\n");
             }
-            if !tail_notices.is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(&tail_notices.join("\n"));
+            answer.push(entry);
+        }
+        let omitted = entries.len() - keep;
+        if omitted > 0 {
+            if !answer.is_empty() {
+                answer.push("\n");
             }
-            out
-        },
-        id,
-        class,
-        budget,
-    )
+            answer.push(&format!("[{omitted} network entries omitted; use filter or browser_network_request with one index.]"));
+        }
+        for notice in tail_notices {
+            if !answer.is_empty() {
+                answer.push("\n");
+            }
+            answer.push(notice);
+        }
+    })
 }
 
 fn shape_generic(
@@ -855,24 +1018,29 @@ fn shape_generic(
     })
 }
 
+/// Find the largest `keep` whose answer fits, writing every candidate into one
+/// buffer: a rejected candidate costs the bytes of one answer written into
+/// reused capacity, not a fresh String per line plus a join.
 fn maximize_count<F>(
     max: usize,
-    build: F,
     id: &RequestId,
     class: ToolClass,
     budget: ResponseBudget,
+    build: F,
 ) -> Option<String>
 where
-    F: Fn(usize) -> String,
+    F: Fn(&mut Answer, usize),
 {
+    let mut answer = Answer::new(id, class, budget);
     let mut low = 0;
     let mut high = max;
     let mut best = None;
     while low <= high {
         let middle = low + (high - low) / 2;
-        let value = build(middle);
-        if tool_fits(&value, id, class, budget) {
-            best = Some(value);
+        answer.clear();
+        build(&mut answer, middle);
+        if answer.fits() {
+            best = Some(middle);
             low = middle + 1;
         } else if middle == 0 {
             break;
@@ -880,7 +1048,9 @@ where
             high = middle - 1;
         }
     }
-    best.or_else(|| Some(build(0)))
+    answer.clear();
+    build(&mut answer, best.unwrap_or(0));
+    Some(answer.finish())
 }
 
 fn maximize_prefix<F>(
@@ -1746,5 +1916,561 @@ mod tests {
                 "jsonrpc error {text:?}"
             );
         }
+    }
+    /// The answer path under test: the shaping code built the whole snapshot
+    /// render (and every candidate of a binary search) before trimming it. These
+    /// gates hold the shipped bytes to a capture from the pristine binary and
+    /// hold the work to a bound that the rebuild-per-candidate design cannot meet.
+    const ANSWER_FIXTURES: &str = include_str!("../tests/fixtures/snapshot_answers.json");
+
+    fn answer_budgets() -> [(&'static str, ResponseBudget); 3] {
+        [
+            (
+                "default",
+                ResponseBudget {
+                    max_bytes: Some(9 * 1024),
+                    max_lines: Some(200),
+                },
+            ),
+            (
+                "bytes4096",
+                ResponseBudget {
+                    max_bytes: Some(4096),
+                    max_lines: Some(200),
+                },
+            ),
+            (
+                "lines60",
+                ResponseBudget {
+                    max_bytes: Some(9 * 1024),
+                    max_lines: Some(60),
+                },
+            ),
+        ]
+    }
+
+    struct AnswerCase {
+        page: String,
+        step: String,
+        tool: String,
+        id: RequestId,
+        text: String,
+        shape: ResponseShape,
+        answers: serde_json::Value,
+    }
+
+    fn answer_cases() -> Vec<AnswerCase> {
+        let fixtures: serde_json::Value = serde_json::from_str(ANSWER_FIXTURES).expect("fixtures");
+        fixtures["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .map(|case| {
+                let units = case["units"]
+                    .as_array()
+                    .expect("units")
+                    .iter()
+                    .map(|unit| unit.as_str().expect("unit").to_owned())
+                    .collect::<Vec<_>>();
+                let id = match &case["id"] {
+                    serde_json::Value::Number(number) => {
+                        RequestId::Number(number.as_i64().expect("numeric id"))
+                    }
+                    other => RequestId::String(other.as_str().expect("string id").into()),
+                };
+                AnswerCase {
+                    page: case["page"].as_str().expect("page").to_owned(),
+                    step: case["step"].as_str().expect("step").to_owned(),
+                    tool: case["tool"].as_str().expect("tool").to_owned(),
+                    id,
+                    text: units.join("\n"),
+                    shape: ResponseShape {
+                        page: case["page_section"].as_str().map(str::to_owned),
+                        result_prefix: case["result_prefix"].as_str().map(str::to_owned),
+                        snapshot: Some(SnapshotStructure {
+                            legacy: String::new(),
+                            head: case["head"].as_str().map(str::to_owned),
+                            units,
+                            renderer_incomplete: case["renderer_incomplete"]
+                                .as_str()
+                                .map(str::to_owned),
+                            renderer_incomplete_index: case["renderer_incomplete_index"]
+                                .as_u64()
+                                .map(|index| index as usize),
+                        }),
+                        ..ResponseShape::default()
+                    },
+                    answers: case["answers"].clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn shape_case(case: &AnswerCase, budget: ResponseBudget) -> String {
+        shape_tool_text_with_shape(
+            &case.tool,
+            case.text.clone(),
+            false,
+            &case.id,
+            budget,
+            Some(&case.shape),
+        )
+    }
+
+    #[test]
+    fn shaped_snapshot_answers_are_byte_identical_to_the_pristine_capture() {
+        let mut checked = 0;
+        for case in answer_cases() {
+            for (label, budget) in answer_budgets() {
+                let Some(expected) = case.answers.get(label).and_then(|value| value.as_str())
+                else {
+                    continue;
+                };
+                assert_eq!(
+                    shape_case(&case, budget),
+                    expected,
+                    "{} {} {label}: the delivered answer changed",
+                    case.page,
+                    case.step
+                );
+                checked += 1;
+            }
+        }
+        // A fixture that stopped covering the pages would pass vacuously.
+        assert!(checked >= 13, "fixture set shrank to {checked} answers");
+    }
+
+    /// The build-then-trim design this change replaces, kept as the reference
+    /// the one-pass assembler is swept against.
+    fn reference_snapshot_answer(
+        snapshot: &SnapshotStructure,
+        id: &RequestId,
+        class: ToolClass,
+        budget: ResponseBudget,
+    ) -> Option<String> {
+        fn build(snapshot: &SnapshotStructure, keep: usize) -> String {
+            let (mandatory, optional) = snapshot_parts(snapshot);
+            let kept = keep.min(optional.len());
+            let omitted = optional.len().saturating_sub(kept);
+            let mut output = mandatory.into_iter().map(bounded_field).collect::<Vec<_>>();
+            output.extend(optional.into_iter().take(kept).map(str::to_owned));
+            if omitted > 0 {
+                output.push(snapshot_notice(omitted));
+            }
+            output.join("\n")
+        }
+        let optional = snapshot_parts(snapshot).1.len();
+        let mut low = 0;
+        let mut high = optional;
+        let mut best = None;
+        while low <= high {
+            let middle = low + (high - low) / 2;
+            let value = build(snapshot, middle);
+            if tool_fits(&value, id, class, budget) {
+                best = Some(value);
+                low = middle + 1;
+            } else if middle == 0 {
+                break;
+            } else {
+                high = middle - 1;
+            }
+        }
+        best.or_else(|| Some(build(snapshot, 0)))
+    }
+
+    fn reference_post_action_answer(
+        result: &str,
+        snapshot: &SnapshotStructure,
+        id: &RequestId,
+        class: ToolClass,
+        budget: ResponseBudget,
+    ) -> Option<String> {
+        let result_units = result.lines().collect::<Vec<_>>();
+        let snapshot_count = snapshot_parts(snapshot).1.len();
+        let mut low = 0;
+        let mut high = result_units.len().saturating_add(snapshot_count);
+        let mut best = None;
+        while low <= high {
+            let middle = low + (high - low) / 2;
+            let value = reference_post_action_build(&result_units, snapshot, middle);
+            if tool_fits(&value, id, class, budget) {
+                best = Some(value);
+                low = middle + 1;
+            } else if middle == 0 {
+                break;
+            } else {
+                high = middle - 1;
+            }
+        }
+        best.or_else(|| Some(reference_post_action_build(&result_units, snapshot, 0)))
+    }
+
+    fn reference_post_action_build(
+        result_units: &[&str],
+        snapshot: &SnapshotStructure,
+        keep: usize,
+    ) -> String {
+        let result_keep = keep.min(result_units.len());
+        let snapshot_keep = keep.saturating_sub(result_units.len());
+        let mut out = result_units
+            .iter()
+            .take(result_keep)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let omitted = result_units.len().saturating_sub(result_keep);
+        if omitted > 0 {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("[{omitted} result lines omitted.]"));
+        }
+        format!(
+            "{out}\n\n### Snapshot\n{}",
+            reference_snapshot_answer_build(snapshot, snapshot_keep)
+        )
+    }
+
+    fn reference_snapshot_answer_build(snapshot: &SnapshotStructure, keep: usize) -> String {
+        let (mandatory, optional) = snapshot_parts(snapshot);
+        let kept = keep.min(optional.len());
+        let omitted = optional.len().saturating_sub(kept);
+        let mut output = mandatory.into_iter().map(bounded_field).collect::<Vec<_>>();
+        output.extend(optional.into_iter().take(kept).map(str::to_owned));
+        if omitted > 0 {
+            output.push(snapshot_notice(omitted));
+        }
+        output.join("\n")
+    }
+
+    fn reference_evaluate_answer(
+        value: &str,
+        snapshot: &SnapshotStructure,
+        id: &RequestId,
+        class: ToolClass,
+        budget: ResponseBudget,
+    ) -> Option<String> {
+        let snapshot_count = snapshot_parts(snapshot).1.len();
+        let build = |keep: usize| {
+            let preview_bytes = utf8_floor(value, keep.min(value.len()));
+            let rendered = serde_json::json!({"truncated": true, "bytes": value.len(), "preview": &value[..preview_bytes]}).to_string();
+            format!(
+                "{rendered}\n\n### Snapshot\n{}",
+                reference_snapshot_answer_build(snapshot, keep.saturating_sub(value.len()))
+            )
+        };
+        let mut low = 0;
+        let mut high = value.len().saturating_add(snapshot_count);
+        let mut best = None;
+        while low <= high {
+            let middle = low + (high - low) / 2;
+            let candidate = build(middle);
+            if tool_fits(&candidate, id, class, budget) {
+                best = Some(candidate);
+                low = middle + 1;
+            } else if middle == 0 {
+                break;
+            } else {
+                high = middle - 1;
+            }
+        }
+        best.or_else(|| Some(build(0)))
+    }
+
+    #[test]
+    fn an_empty_result_keeps_the_snapshot_section_separator() {
+        let snapshot = SnapshotStructure {
+            legacy: String::new(),
+            units: vec!["- generic".to_owned()],
+            head: Some("- generic".to_owned()),
+            renderer_incomplete: None,
+            renderer_incomplete_index: None,
+        };
+        let shaped = shape_post_action_structured(
+            "",
+            &snapshot,
+            &RequestId::Number(1),
+            ToolClass::Success,
+            budget(4096, 16),
+        )
+        .expect("post-action answer");
+        assert_eq!(shaped, "\n\n### Snapshot\n- generic");
+    }
+
+    /// Shapes the fixtures do not contain: an over-long mandatory head (which
+    /// the answer bounds), a head that is also the truncation marker, a marker
+    /// index in the middle of the units, and the smallest possible snapshot.
+    fn synthetic_snapshots() -> Vec<(&'static str, SnapshotStructure)> {
+        let long_head = format!("- generic \"{}\" [ref=e1]", "h".repeat(600));
+        let marker =
+            "- … (snapshot construction incomplete after 900 elements (wall time))".to_owned();
+        let mut middle_marker_units = vec![String::from("- generic")];
+        middle_marker_units.extend((0..40).map(|index| format!("  - text: row {index}")));
+        middle_marker_units.push(marker.clone());
+        middle_marker_units.extend((0..40).map(|index| format!("  - text: tail {index}")));
+        vec![
+            (
+                "over-long head",
+                SnapshotStructure {
+                    legacy: String::new(),
+                    units: vec![long_head.clone(), "- text: body".to_owned()],
+                    head: Some(long_head),
+                    renderer_incomplete: None,
+                    renderer_incomplete_index: None,
+                },
+            ),
+            (
+                "head is the marker",
+                SnapshotStructure {
+                    legacy: String::new(),
+                    units: vec![marker.clone(), "- text: body".to_owned()],
+                    head: Some(marker.clone()),
+                    renderer_incomplete: Some(marker.clone()),
+                    renderer_incomplete_index: Some(0),
+                },
+            ),
+            (
+                "marker in the middle",
+                SnapshotStructure {
+                    legacy: String::new(),
+                    head: Some(middle_marker_units[0].clone()),
+                    units: middle_marker_units,
+                    renderer_incomplete: Some(marker.clone()),
+                    renderer_incomplete_index: Some(41),
+                },
+            ),
+            (
+                "single unit",
+                SnapshotStructure {
+                    legacy: String::new(),
+                    units: vec!["- generic".to_owned()],
+                    head: Some("- generic".to_owned()),
+                    renderer_incomplete: None,
+                    renderer_incomplete_index: None,
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_one_pass_snapshot_assembler_matches_the_search_it_replaces() {
+        let byte_limits = [
+            0, 64, 96, 128, 160, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 9216,
+            12288, 16384, 32768,
+        ];
+        let line_limits = [0, 1, 2, 3, 5, 10, 20, 40, 60, 100, 200, 400, 1200];
+        let mut budgets = Vec::new();
+        for bytes in byte_limits {
+            budgets.push(ResponseBudget {
+                max_bytes: Some(bytes),
+                max_lines: None,
+            });
+            budgets.push(ResponseBudget {
+                max_bytes: Some(bytes),
+                max_lines: Some(200),
+            });
+        }
+        for lines in line_limits {
+            budgets.push(ResponseBudget {
+                max_bytes: None,
+                max_lines: Some(lines),
+            });
+            budgets.push(ResponseBudget {
+                max_bytes: Some(9 * 1024),
+                max_lines: Some(lines),
+            });
+        }
+        budgets.push(ResponseBudget {
+            max_bytes: None,
+            max_lines: None,
+        });
+
+        let id = RequestId::Number(3);
+        let mut compared = 0;
+        for case in answer_cases() {
+            let Some(snapshot) = case.shape.snapshot.as_ref() else {
+                continue;
+            };
+            for budget in &budgets {
+                let reference =
+                    reference_snapshot_answer(snapshot, &id, ToolClass::Success, *budget);
+                let assembled =
+                    shape_snapshot_structured(snapshot, &id, ToolClass::Success, *budget);
+                assert_eq!(
+                    assembled, reference,
+                    "snapshot {} {} at {budget:?}",
+                    case.page, case.step
+                );
+
+                let reference = reference_post_action_answer(
+                    &case.text,
+                    snapshot,
+                    &id,
+                    ToolClass::Success,
+                    *budget,
+                );
+                let assembled = shape_post_action_structured(
+                    &case.text,
+                    snapshot,
+                    &id,
+                    ToolClass::Success,
+                    *budget,
+                );
+                assert_eq!(
+                    assembled, reference,
+                    "post-action {} {} at {budget:?}",
+                    case.page, case.step
+                );
+
+                let value = &case.text[..case.text.len().min(4096)];
+                let reference =
+                    reference_evaluate_answer(value, snapshot, &id, ToolClass::Success, *budget);
+                let assembled =
+                    shape_evaluate_structured(value, snapshot, &id, ToolClass::Success, *budget);
+                assert_eq!(
+                    assembled, reference,
+                    "evaluate {} {} at {budget:?}",
+                    case.page, case.step
+                );
+                compared += 1;
+            }
+        }
+        for (label, snapshot) in synthetic_snapshots() {
+            for budget in &budgets {
+                let reference =
+                    reference_snapshot_answer(&snapshot, &id, ToolClass::Success, *budget);
+                let assembled =
+                    shape_snapshot_structured(&snapshot, &id, ToolClass::Success, *budget);
+                assert_eq!(assembled, reference, "{label} at {budget:?}");
+
+                let reference = reference_post_action_answer(
+                    "- ok",
+                    &snapshot,
+                    &id,
+                    ToolClass::Success,
+                    *budget,
+                );
+                let assembled = shape_post_action_structured(
+                    "- ok",
+                    &snapshot,
+                    &id,
+                    ToolClass::Success,
+                    *budget,
+                );
+                assert_eq!(assembled, reference, "post-action {label} at {budget:?}");
+            }
+        }
+        assert!(compared > 300, "sweep covered only {compared} sweeps");
+    }
+
+    #[test]
+    fn the_answer_buffer_tracks_the_wire_and_line_model_it_checks_against() {
+        let id = RequestId::Number(11);
+        let text = "quote \" backslash \\ newline\n tab\t caf\u{e9} \u{1} end\n\nblank";
+        for (class, budget) in [
+            (ToolClass::Success, budget(64, 2)),
+            (ToolClass::BrowserError, budget(128, 3)),
+            (ToolClass::Success, budget(4096, 16)),
+        ] {
+            let mut answer = Answer::new(&id, class, budget);
+            for piece in text.split('|') {
+                answer.push(piece);
+                assert_eq!(
+                    answer.lines(),
+                    decoded_lines(&answer.text),
+                    "line model diverged for {:?}",
+                    answer.text
+                );
+                assert_eq!(
+                    answer.fits(),
+                    tool_fits(&answer.text, &id, class, budget),
+                    "wire model diverged for {:?}",
+                    answer.text
+                );
+                assert_eq!(
+                    answer.fits_line(2, 0),
+                    tool_fits(&format!("{}\"abc", answer.text), &id, class, budget),
+                    "line model diverged for {:?}",
+                    answer.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_notice_length_matches_the_rendered_notice() {
+        for omitted in [1, 2, 9, 10, 11, 99, 100, 101, 999, 1000, 1200, 99_999] {
+            assert_eq!(
+                snapshot_notice_len(omitted),
+                escaped_len(&snapshot_notice(omitted)),
+                "length model diverged at {omitted}"
+            );
+        }
+    }
+    #[test]
+    fn the_snapshot_answer_is_written_once_not_rebuilt_per_candidate() {
+        // The build-then-trim design rebuilt the whole answer at every candidate
+        // of a binary search: 2,678 allocations for a 1,200-line page. The answer
+        // is now written once under the budget, so the bound is what protects the
+        // work removal - restoring the rebuild fails here, not merely slows down.
+        const SNAPSHOT_ALLOCATIONS: u64 = 64;
+        const POST_ACTION_ALLOCATIONS: u64 = 200;
+
+        let cases = answer_cases();
+        let snapshot_case = cases
+            .iter()
+            .find(|case| case.page == "heavy.html" && case.step == "snapshot")
+            .expect("heavy snapshot fixture");
+        let snapshot = snapshot_case.shape.snapshot.clone().expect("snapshot");
+        let id = RequestId::Number(3);
+        for budget in [
+            ResponseBudget {
+                max_bytes: Some(9 * 1024),
+                max_lines: Some(200),
+            },
+            ResponseBudget {
+                max_bytes: Some(4096),
+                max_lines: Some(200),
+            },
+            ResponseBudget {
+                max_bytes: Some(9 * 1024),
+                max_lines: Some(60),
+            },
+        ] {
+            let (answer, calls) = crate::allocation_counter::count_calls(|| {
+                shape_snapshot_structured(&snapshot, &id, ToolClass::Success, budget)
+            });
+            let answer = answer.expect("snapshot answer");
+            assert!(
+                answer.len() > 1_000,
+                "the measured answer collapsed to {} bytes",
+                answer.len()
+            );
+            assert!(
+                calls <= SNAPSHOT_ALLOCATIONS,
+                "shaping a {}-line snapshot cost {calls} allocations at {budget:?}; \
+                 the answer is being rebuilt per candidate again",
+                snapshot.units.len()
+            );
+        }
+
+        let post = cases
+            .iter()
+            .find(|case| case.step == "click")
+            .expect("post-action fixture");
+        let (answer, calls) = crate::allocation_counter::count_calls(|| {
+            shape_case(
+                post,
+                ResponseBudget {
+                    max_bytes: Some(9 * 1024),
+                    max_lines: Some(200),
+                },
+            )
+        });
+        assert!(answer.len() > 1_000);
+        assert!(
+            calls <= POST_ACTION_ALLOCATIONS,
+            "shaping a post-action answer cost {calls} allocations"
+        );
     }
 }
