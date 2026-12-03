@@ -25,6 +25,12 @@ jobs:
       - name: Cargo test (core workspace)
         run: cargo test --locked
 
+      # `cargo test` above runs the root package only, so the agent package and
+      # its snapshots/ref gates have to be named. Its browser tests share one
+      # Chromium budget, so they run one at a time.
+      - name: Cargo test (agent)
+        run: cargo test --locked -p rustwright-agent -- --test-threads=1
+
       - name: Cargo test (CLI)
         run: cargo test --manifest-path cli/Cargo.toml --locked
 
