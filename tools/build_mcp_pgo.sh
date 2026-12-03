@@ -58,6 +58,14 @@ if [[ ! -x "$profdata_bin" && ! -f "$profdata_bin" ]]; then
   exit 127
 fi
 
+# The instrumented binary links a profiling runtime that must match rustc's
+# instrumentation version; when it does not, training writes no .profraw at all
+# and the failure surfaces later at merge time as "no .profraw files". Record
+# every version in the link path so a mismatch names its source.
+echo "==> toolchain: $(rustc "+${toolchain}" --version)" >&2
+echo "==> llvm-profdata: ${profdata_bin} ($("$profdata_bin" --version 2>/dev/null | head -1))" >&2
+echo "==> linker driver: $(cc --version 2>/dev/null | head -1)" >&2
+
 case "$target" in
   x86_64-unknown-linux-musl)
     musl_cc="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER:-x86_64-linux-musl-gcc}"

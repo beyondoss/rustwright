@@ -26,6 +26,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   MACOSX_DEPLOYMENT_TARGET: "11.0"
+  # Pinned by exact version: the macOS PGO cell links a profiling runtime, and
+  # the runner image's clang moved to a version that rejects rustc's newer
+  # instrumentation ("Runtime and instrumentation version mismatch"). A floating
+  # `stable` let that happen between v0.3.7 and v0.3.8; pin it and bump on purpose.
+  RUSTWRIGHT_RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   build:
@@ -116,7 +121,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUSTWRIGHT_RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
           components: llvm-tools-preview
 
@@ -147,6 +152,7 @@ jobs:
         shell: bash
         env:
           RUSTWRIGHT_PGO_TARGET: ${{ matrix.target }}
+          RUSTWRIGHT_PGO_TOOLCHAIN: ${{ env.RUSTWRIGHT_RUST_TOOLCHAIN }}
         run: |
           set -euo pipefail
           manifest="${{ matrix.crate }}/Cargo.toml"
