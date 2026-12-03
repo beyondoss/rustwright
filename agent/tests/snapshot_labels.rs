@@ -3,12 +3,14 @@
 //! `agent/src/snapshot.js` derives an element's accessible name from the labels
 //! that label it. The shipped walk read `HTMLElement.labels` per labelable
 //! element, which constructs a live `LabelsNodeList` per element; Blink's
-//! live-list bookkeeping is quadratic in that count, so large pages exhausted
-//! the construction budget and returned a silently partial tree. The walk now
-//! builds the association once per snapshot from `label.control`.
+//! live-list bookkeeping is quadratic in that count, so large pages ran for
+//! seconds and, under the wall-clock construction bound of the day, returned a
+//! silently partial tree. The walk now builds the association once per snapshot
+//! from `label.control`, and construction is bounded by visited nodes rather than
+//! elapsed time.
 //!
-//! Three properties are asserted here, each of which fails if the association
-//! is removed or re-derived incorrectly:
+//! The properties asserted here each fail if the association is removed, is
+//! re-derived incorrectly, or if a clock creeps back into construction:
 //!
 //! 1. the association equals `el.labels` for every element of every fixture page
 //!    (the DOM rule itself);
@@ -18,7 +20,10 @@
 //!    the walk now completes a 21.9k-element page inside the shipped budget;
 //! 4. the page reports only the ref span (`nextRef`) instead of an array holding
 //!    one string per assigned ref, and the span really is every ref it assigned
-//!    (the work-removal contract: the actor derives the valid set from it).
+//!    (the work-removal contract: the actor derives the valid set from it);
+//! 5. the answer is a function of the tree, not of the machine: an idle box, a
+//!    box with every core busy, and an injected per-element stall produce the
+//!    same bytes (the load-independence contract).
 
 use std::{
     io::{Read, Write},
@@ -101,9 +106,28 @@ impl Drop for FixtureServer {
 }
 
 fn serve_fixture(stream: &mut TcpStream, root: &Path) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut bytes = [0_u8; 4096];
-    let read = stream.read(&mut bytes).unwrap_or(0);
+    let mut read = 0;
+    // Chromium preconnects: a socket can be accepted before, or without, a
+    // request. Answering one served the default fixture, so a page the test
+    // asked for could quietly arrive as `tiny.html` and a byte comparison could
+    // pass against the wrong page.
+    while read < bytes.len() {
+        match stream.read(&mut bytes[read..]) {
+            Ok(0) => break,
+            Ok(count) => {
+                read += count;
+                if bytes[..read].windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if read == 0 {
+        return;
+    }
     let request = String::from_utf8_lossy(&bytes[..read]);
     let path = request
         .lines()
@@ -150,21 +174,33 @@ fn evaluate(page: &Page, expression: &str) -> Value {
         .unwrap_or_else(|error| panic!("evaluate snapshot harness: {error}"))
 }
 
-/// Lift the snapshot's two page-side caps in both scripts identically, so a
-/// byte comparison covers the whole page instead of the first 1,200 lines.
+/// Lift the snapshot's page-side caps in both scripts identically, so a byte
+/// comparison covers the whole page instead of the first 1,200 lines. The frozen
+/// baseline bounds construction by wall clock and the shipped walk bounds it by
+/// visited nodes, so either cap counts; a script carrying neither is a harness
+/// fault, not a pass.
 fn uncapped(script: &str, label: &str) -> String {
     let mut lifted = script.to_owned();
+    let mut caps = 0_u8;
     for (needle, replacement) in [
         ("const MAX_CONSTRUCTION_MS = 250;", "const MAX_CONSTRUCTION_MS = 120000;"),
+        ("const MAX_NODES = 200000;", "const MAX_NODES = 100000000;"),
         ("const MAX_LINES = 1200;", "const MAX_LINES = 100000;"),
     ] {
-        assert_eq!(
-            lifted.matches(needle).count(),
-            1,
-            "{label} script no longer contains `{needle}`; the cap-lifting harness must be updated"
+        let matches = lifted.matches(needle).count();
+        assert!(
+            matches <= 1,
+            "{label} script contains `{needle}` {matches} times; the cap-lifting harness must be updated"
         );
-        lifted = lifted.replace(needle, replacement);
+        if matches == 1 {
+            caps += 1;
+            lifted = lifted.replace(needle, replacement);
+        }
     }
+    assert_eq!(
+        caps, 2,
+        "{label} script no longer carries the construction and render caps; the cap-lifting harness must be updated"
+    );
     lifted
 }
 
@@ -438,5 +474,199 @@ fn snapshot_ships_a_ref_span_not_one_string_per_ref() {
                 "{page}: no refs were assigned; the span check is vacuous"
             );
         }
+    }
+}
+
+/// One snapshot of a page, reduced to the facts that must not move: the digest of
+/// the whole page payload, its size, the ref counter, and the truncation marker.
+#[derive(Debug)]
+struct Capture {
+    label: &'static str,
+    digest: String,
+    elements: u64,
+    bytes: u64,
+    millis: u64,
+    next_ref: u64,
+    incomplete: Option<String>,
+}
+
+impl Capture {
+    fn parse(label: &'static str, value: &Value) -> Self {
+        Self {
+            label,
+            digest: value["digest"].as_str().expect("capture digest").to_owned(),
+            elements: value["elements"].as_u64().expect("capture elements"),
+            bytes: value["bytes"].as_u64().expect("capture bytes"),
+            millis: value["ms"].as_u64().expect("capture ms"),
+            next_ref: value["nextRef"].as_u64().expect("capture nextRef"),
+            incomplete: value["incomplete"].as_str().map(ToOwned::to_owned),
+        }
+    }
+}
+
+/// `stall_micros` burns that much CPU inside every `getBoundingClientRect` the
+/// walk calls, which is the machine-load variable made explicit: the same page,
+/// the same walk, a different cost per visited element. The hook is removed
+/// before the expression returns so it cannot leak into the next capture.
+fn capture_expression(stall_micros: u32) -> String {
+    format!(
+        r#"(() => {{
+  const helper = ({SNAPSHOT});
+  const stallMicros = {stall_micros};
+  const native = Element.prototype.getBoundingClientRect;
+  if (stallMicros > 0) {{
+    Element.prototype.getBoundingClientRect = function () {{
+      const deadline = performance.now() + stallMicros / 1000;
+      while (performance.now() < deadline) {{}}
+      return native.call(this);
+    }};
+  }}
+  try {{
+    const started = performance.now();
+    const value = helper({OPTIONS});
+    const elapsed = performance.now() - started;
+    const serialized = JSON.stringify(value);
+    let hash = 0xcbf29ce484222325n;
+    for (let index = 0; index < serialized.length; index += 1) {{
+      hash ^= BigInt(serialized.charCodeAt(index));
+      hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+    }}
+    return {{
+      digest: hash.toString(16),
+      elements: document.querySelectorAll('*').length,
+      bytes: serialized.length,
+      ms: Math.round(elapsed),
+      nextRef: value.nextRef,
+      incomplete: value.rendererIncomplete,
+    }};
+  }} finally {{
+    Element.prototype.getBoundingClientRect = native;
+  }}
+}})()"#
+    )
+}
+
+fn busy_threads(count: usize) -> (Arc<AtomicBool>, Vec<thread::JoinHandle<()>>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let handles = (0..count)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            })
+        })
+        .collect();
+    (stop, handles)
+}
+
+/// The same page must answer byte-identically whether the machine is idle, has
+/// every core busy, or makes each visited element ten microseconds more
+/// expensive. Construction used to stop when a 250 ms wall-clock budget expired,
+/// so the cut point moved with machine load and every ref after it named a
+/// different element: an agent's `e1234` meant one element on an idle box and
+/// another on a loaded one. Restoring any deadline makes this gate red.
+#[test]
+fn snapshot_answer_does_not_depend_on_machine_load() {
+    let Some(browser) = launch() else { return };
+    let _lock = BROWSER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let server = FixtureServer::start();
+    let plain = capture_expression(0);
+    let stalled = capture_expression(10);
+    // `huge.html` passes the element valve and `text-huge.html` passes the node
+    // valve, so each fixed cut point is exercised, not only the completing walk.
+    // The element count pins that the fixture actually loaded: a byte comparison
+    // between six captures of the wrong page would pass and prove nothing.
+    for (fixture, expected_elements) in [
+        ("heavy.html", 21_916),
+        ("huge.html", 60_008),
+        ("text-huge.html", 20_007),
+    ] {
+        let page = open(&browser, &server.url(fixture));
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            runs.push(Capture::parse("idle", &evaluate(&page, &plain)));
+        }
+        runs.push(Capture::parse("stalled", &evaluate(&page, &stalled)));
+        let (stop, handles) = busy_threads(3);
+        thread::sleep(Duration::from_millis(200));
+        runs.push(Capture::parse("loaded", &evaluate(&page, &plain)));
+        runs.push(Capture::parse("loaded+stalled", &evaluate(&page, &stalled)));
+        stop.store(true, Ordering::Relaxed);
+        for handle in handles {
+            handle.join().expect("busy thread");
+        }
+        runs.push(Capture::parse("idle-after-load", &evaluate(&page, &plain)));
+
+        let first = &runs[0];
+        assert_eq!(
+            first.elements, expected_elements,
+            "{fixture}: captured a page with {} elements, not {expected_elements}; the fixture did \
+             not load and the comparison below would be vacuous",
+            first.elements
+        );
+        for run in &runs[1..] {
+            assert_eq!(
+                run.digest, first.digest,
+                "{fixture}: the {} run answered differently from the {} run ({:?} vs {:?}; \
+                 {} vs {} bytes; {} vs {} ms; nextRef {} vs {}); the cut point depends on machine load",
+                run.label,
+                first.label,
+                run.incomplete,
+                first.incomplete,
+                run.bytes,
+                first.bytes,
+                run.millis,
+                first.millis,
+                run.next_ref,
+                first.next_ref,
+            );
+        }
+        // Anti-vacuity: the injected stall must have actually slowed the walk, or
+        // the comparison above proves nothing about load. Ten microseconds per
+        // visited element is far more than the ~5 µs an element costs unwrapped.
+        let idle_millis = runs
+            .iter()
+            .filter(|run| run.label == "idle")
+            .map(|run| run.millis)
+            .min()
+            .unwrap_or_default();
+        let stalled_millis = runs
+            .iter()
+            .find(|run| run.label == "stalled")
+            .map(|run| run.millis)
+            .unwrap_or_default();
+        assert!(
+            stalled_millis * 2 >= idle_millis * 3,
+            "{fixture}: the injected stall did not slow the walk ({idle_millis} ms idle vs \
+             {stalled_millis} ms stalled); the load comparison is vacuous"
+        );
+        let incomplete = first.incomplete.as_deref().unwrap_or("");
+        match fixture {
+            "heavy.html" => assert!(
+                !incomplete.contains("construction incomplete"),
+                "heavy.html exhausted a construction valve: {incomplete}"
+            ),
+            "huge.html" => assert!(
+                incomplete.contains("after 50000 elements (element limit)"),
+                "huge.html did not cut at the element valve: {incomplete}"
+            ),
+            _ => assert!(
+                incomplete.contains("(node budget)"),
+                "text-huge.html did not cut at the node valve: {incomplete}"
+            ),
+        }
+        eprintln!(
+            "{fixture}: {} runs identical ({} bytes, nextRef {}, {} ms idle to {} ms stalled) {:?}",
+            runs.len(),
+            first.bytes,
+            first.next_ref,
+            idle_millis,
+            runs.iter().map(|run| run.millis).max().unwrap_or_default(),
+            first.incomplete,
+        );
     }
 }
