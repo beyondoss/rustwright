@@ -15,7 +15,10 @@
 //! 2. a full snapshot reads no `.labels` NodeList at all (the cost shape);
 //! 3. the walk's outline is byte-identical to the frozen baseline walk on every
 //!    fixture page once both are allowed to finish (the behaviour contract), and
-//!    the walk now completes a 21.9k-element page inside the shipped budget.
+//!    the walk now completes a 21.9k-element page inside the shipped budget;
+//! 4. the page reports only the ref span (`nextRef`) instead of an array holding
+//!    one string per assigned ref, and the span really is every ref it assigned
+//!    (the work-removal contract: the actor derives the valid set from it).
 
 use std::{
     io::{Read, Write},
@@ -376,4 +379,64 @@ fn snapshot_walk_completes_a_large_page_inside_the_shipped_budget() {
         value["outline"].as_str().is_some_and(|outline| !outline.is_empty()),
         "large-page snapshot returned no outline"
     );
+}
+
+#[test]
+fn snapshot_ships_a_ref_span_not_one_string_per_ref() {
+    let Some(browser) = launch() else { return };
+    let _lock = BROWSER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let server = FixtureServer::start();
+    // The actor derives the live refs from this span, so the page must report
+    // exactly the refs it assigned: counting the attributes it stamped checks
+    // contiguity from the page's own state, not from the outline (which is
+    // truncated at 1,200 lines while ref assignment is not).
+    let harness = r#"(() => {
+  const helper = (/*SCRIPT*/);
+  const value = helper(/*OPTIONS*/);
+  return {
+    hasRefs: Object.prototype.hasOwnProperty.call(value, 'refs'),
+    keys: Object.keys(value).sort().join(','),
+    nextRef: value.nextRef,
+    assigned: document.querySelectorAll('[data-rustwright-ref]').length,
+    startRef: 1,
+  };
+})()"#
+        .replace("/*SCRIPT*/", SNAPSHOT)
+        .replace("/*OPTIONS*/", OPTIONS);
+    for page in PAGES {
+        let value = evaluate(&open(&browser, &server.url(page)), &harness);
+        assert_eq!(
+            value["hasRefs"], false,
+            "{page}: the page shipped a per-ref array again ({})",
+            value["keys"]
+        );
+        assert!(
+            value["keys"]
+                .as_str()
+                .is_some_and(|keys| !keys.split(',').any(|key| key == "refs")),
+            "{page}: unexpected page payload keys {}",
+            value["keys"]
+        );
+        let next = value["nextRef"].as_u64().expect("nextRef");
+        let start = value["startRef"].as_u64().expect("startRef");
+        let assigned = value["assigned"].as_u64().expect("assigned refs");
+        assert!(
+            next >= start,
+            "{page}: nextRef {next} regressed past startRef {start}"
+        );
+        assert_eq!(
+            assigned,
+            next - start,
+            "{page}: the page assigned {assigned} refs but reported a span of {}",
+            next - start
+        );
+        if page != "tiny.html" {
+            assert!(
+                assigned > 0,
+                "{page}: no refs were assigned; the span check is vacuous"
+            );
+        }
+    }
 }

@@ -266,7 +266,8 @@ function runProduction(renderer, body, extra = {}) {
     listenerOnly,
   ]);
   const result = run(snapshot, body);
-  assert.deepEqual(result.refs, ['e1', 'e2', 'e3', 'e4']);
+  assert.equal(Object.hasOwn(result, 'refs'), false);
+  assert.equal(result.nextRef, 5);
   assert.equal(pointerRoot.getAttribute('data-rustwright-ref'), 'e3');
   assert.equal(pointerChild.getAttribute('data-rustwright-ref'), null);
   assert.equal(propertyClick.getAttribute('data-rustwright-ref'), 'e4');
@@ -292,7 +293,7 @@ function runProduction(renderer, body, extra = {}) {
   const result = run(snapshot, el('body', {}, [
     ...widgets, separator, passiveSeparator, fallback, firstRecognized,
   ]));
-  assert.equal(result.refs.length, roles.length + 2);
+  assert.equal(result.nextRef - 1, roles.length + 2);
   assert.equal(widgets.every((node) => node.hasAttribute('data-rustwright-ref')), true);
   assert.equal(separator.hasAttribute('data-rustwright-ref'), true);
   assert.equal(passiveSeparator.hasAttribute('data-rustwright-ref'), false);
@@ -330,7 +331,7 @@ function runProduction(renderer, body, extra = {}) {
     testLimits: { elements: 2, timeMs: 250, now: () => 0 },
   });
   assert.equal(exact.rendererIncomplete, null);
-  assert.deepEqual(exact.refs, ['e1']);
+  assert.equal(exact.nextRef, 2);
 
   const overflowFirst = el('button', { 'aria-label': 'First' });
   const second = el('button', { 'aria-label': 'Second' });
@@ -338,7 +339,7 @@ function runProduction(renderer, body, extra = {}) {
     testLimits: { elements: 2, timeMs: 250, now: () => 0 },
   });
   assert.match(overflow.rendererIncomplete, /after 2 elements \(element limit\)/);
-  assert.deepEqual(overflow.refs, ['e1']);
+  assert.equal(overflow.nextRef, 2);
   assert.equal(second.getAttribute('data-rustwright-ref'), null);
 }
 
@@ -349,7 +350,7 @@ function runProduction(renderer, body, extra = {}) {
     testLimits: { elements: 50000, timeMs: 2, now: () => tick++ },
   });
   assert.match(result.rendererIncomplete, /after 1 elements \(wall time\)/);
-  assert.deepEqual(result.refs, []);
+  assert.equal(result.nextRef, 1);
 }
 
 // Find searches the constructed subset, caps paths, carries current refs, and
@@ -373,7 +374,7 @@ function runProduction(renderer, body, extra = {}) {
   assert.equal(Object.hasOwn(capped, 'outline'), false);
   for (const match of capped.find.matches) {
     assert.notEqual(match.ref, null);
-    assert.equal(capped.refs.includes(match.ref), true);
+    assert.equal(Number(match.ref.slice(1)) < capped.nextRef, true);
     assert.equal(match.line.includes(`[ref=${match.ref}]`), true);
     assert.equal(global.document.querySelector(`[data-rustwright-ref="${match.ref}"]`) !== null, true);
   }
@@ -383,7 +384,7 @@ function runProduction(renderer, body, extra = {}) {
     el('button', { 'aria-label': 'Beta' }),
   ]), { find: { kind: 'regex', pattern: '^button Alpha \\d+$', flags: 'i' } });
   assert.equal(regex.find.totalMatches, 1);
-  assert.equal(regex.find.matches[0].ref, regex.refs[0]);
+  assert.equal(regex.find.matches[0].ref, 'e1');
 
   const subsetButtons = Array.from({ length: 10 }, (_, index) =>
     el('button', { 'aria-label': `Subset ${index}` }));
@@ -394,7 +395,7 @@ function runProduction(renderer, body, extra = {}) {
   assert.equal(subset.find.incomplete, true);
   assert.equal(subset.find.coveredElements, 5);
   assert.equal(subset.find.matches.length, 4);
-  assert.deepEqual(subset.refs, ['e1', 'e2', 'e3', 'e4']);
+  assert.equal(subset.nextRef, 5);
 }
 
 // Ref lifecycle is transactional across repeated calls on the same document.
@@ -405,12 +406,12 @@ function runProduction(renderer, body, extra = {}) {
   const survivor = el('button', { 'aria-label': 'Survivor' });
   const fixtureDocument = new Document(el('body', {}, [excluded, survivor]));
   const first = runDocument(snapshot, fixtureDocument);
-  assert.deepEqual(first.refs, ['e1', 'e2']);
+  assert.equal(first.nextRef, 3);
   excluded.setAttribute('aria-hidden', 'true');
   const second = runDocument(snapshot, fixtureDocument, { startRef: first.nextRef });
   assert.equal(excluded.getAttribute('data-rustwright-ref'), null);
-  assert.equal(second.refs.includes('e1'), false);
-  assert.deepEqual(second.refs, ['e3']);
+  assert.equal(survivor.getAttribute('data-rustwright-ref'), 'e3');
+  assert.equal(second.nextRef, 4);
 
   const targetSelector = '[data-rustwright-ref="e3"]';
   fixtureDocument.missingSelectors.add(targetSelector);
@@ -419,7 +420,7 @@ function runProduction(renderer, body, extra = {}) {
     target: targetSelector,
   });
   assert.equal(missing.outline, '- (snapshot target is no longer available)');
-  assert.deepEqual(missing.refs, []);
+  assert.equal(missing.nextRef, second.nextRef);
   assert.equal(survivor.getAttribute('data-rustwright-ref'), null);
 }
 
@@ -457,7 +458,6 @@ function runProduction(renderer, body, extra = {}) {
     outline: result.outline,
     units: result.units,
     rendererIncomplete: result.rendererIncomplete,
-    refs: result.refs,
     refMap: Object.fromEntries(fixtureDocument.all()
       .filter((node) => node.hasAttribute('data-rustwright-ref'))
       .map((node) => [node.getAttribute('data-rustwright-ref'), node.getAttribute('id')])),
@@ -482,7 +482,6 @@ function runProduction(renderer, body, extra = {}) {
       '  - link "Details" [href=/full/path?x=1] [ref=e2]',
     ],
     rendererIncomplete: null,
-    refs: ['e1', 'e2'],
     refMap: { e1: 'save', e2: 'details' },
     domRefs: [
       ['workspace', null], ['heading', null], ['save', 'e1'], ['details', 'e2'],
@@ -500,7 +499,6 @@ function runProduction(renderer, body, extra = {}) {
     outline: '- text: Loose text\n- img "Chart"\n- iframe "/frame" (content not captured)',
     units: ['- text: Loose text', '- img "Chart"', '- iframe "/frame" (content not captured)'],
     rendererIncomplete: null,
-    refs: [],
     refMap: {},
     domRefs: [['loose', null], ['chart', null], ['frame', null]],
     nextRef: 1,
@@ -509,7 +507,7 @@ function runProduction(renderer, body, extra = {}) {
   const missingBody = record(runDocument(legacy, new Document(null)), new Document(null));
   assert.deepEqual(missingBody, {
     outline: '- (page has no body yet)', units: ['- (page has no body yet)'],
-    rendererIncomplete: null, refs: [], refMap: {}, domRefs: [], nextRef: 1,
+    rendererIncomplete: null, refMap: {}, domRefs: [], nextRef: 1,
   });
   const missingTargetDocument = new Document(el('body', {}, [
     el('button', { id: 'old', 'data-rustwright-ref': 'e6', 'aria-label': 'Old' }),
@@ -520,7 +518,7 @@ function runProduction(renderer, body, extra = {}) {
   assert.deepEqual(missingTarget, {
     outline: '- (snapshot target is no longer available)',
     units: ['- (snapshot target is no longer available)'],
-    rendererIncomplete: null, refs: [], refMap: {}, domRefs: [['old', null]], nextRef: 7,
+    rendererIncomplete: null, refMap: {}, domRefs: [['old', null]], nextRef: 7,
   });
 
   const truncatedDocument = new Document(el('body', {},
@@ -530,7 +528,6 @@ function runProduction(renderer, body, extra = {}) {
   assert.equal(truncated.outline, `${expectedLines.join('\n')}\n- … (snapshot truncated)`);
   assert.deepEqual(truncated.units, [...expectedLines, '- … (snapshot truncated)']);
   assert.equal(truncated.rendererIncomplete, '- … (snapshot truncated)');
-  assert.deepEqual(truncated.refs, []);
   assert.equal(truncated.nextRef, 1);
 
   const multiDocument = new Document(el('body', {}, [
@@ -543,13 +540,13 @@ function runProduction(renderer, body, extra = {}) {
     {
       outline: '- button "First" [ref=e1]\n- link "Second" [href=/second] [ref=e2]',
       units: ['- button "First" [ref=e1]', '- link "Second" [href=/second] [ref=e2]'],
-      rendererIncomplete: null, refs: ['e1', 'e2'], refMap: { e1: 'first', e2: 'second' },
+      rendererIncomplete: null, refMap: { e1: 'first', e2: 'second' },
       domRefs: [['first', 'e1'], ['second', 'e2']], nextRef: 3,
     },
     {
       outline: '- button "First" [ref=e3]\n- link "Second" [href=/second] [ref=e4]',
       units: ['- button "First" [ref=e3]', '- link "Second" [href=/second] [ref=e4]'],
-      rendererIncomplete: null, refs: ['e3', 'e4'], refMap: { e3: 'first', e4: 'second' },
+      rendererIncomplete: null, refMap: { e3: 'first', e4: 'second' },
       domRefs: [['first', 'e3'], ['second', 'e4']], nextRef: 5,
     },
   ]);
@@ -644,7 +641,7 @@ function runProduction(renderer, body, extra = {}) {
   const exact = runDocument(snapshot, fixtureDocument, { testLimits: limits });
   const snapshotMs = nativePerformance.now() - started;
   assert.equal((exact.rendererIncomplete || '').includes('construction incomplete'), false);
-  assert.equal(exact.refs.length, 49999);
+  assert.equal(Object.hasOwn(exact, 'refs'), false);
   assert.equal(exact.nextRef, 50000);
   assert.equal(allChildren.slice(0, 49999).every((child, index) =>
     child.getAttribute('data-rustwright-ref') === `e${index + 1}`), true);
@@ -663,11 +660,10 @@ function runProduction(renderer, body, extra = {}) {
   assert.equal(found.find.coveredElements, 50000);
   assert.equal(found.find.totalMatches, 49999);
   assert.equal(found.find.matches.length, 20);
-  assert.equal(found.refs.length, 49999);
   assert.equal(found.nextRef, 50000);
   for (const match of found.find.matches) {
     assert.notEqual(match.ref, null);
-    assert.equal(found.refs.includes(match.ref), true);
+    assert.equal(Number(match.ref.slice(1)) < found.nextRef, true);
     assert.equal(match.line.includes(`[ref=${match.ref}]`), true);
     assert.equal(fixtureDocument.querySelector(`[data-rustwright-ref="${match.ref}"]`) !== null, true);
   }
