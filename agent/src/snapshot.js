@@ -284,17 +284,19 @@
     return find ? {
       find: { matches: [], totalMatches: 0, coveredElements: 0,
         incomplete: false, reason: null },
-      nextRef: startRef, refs: [],
+      nextRef: startRef,
     } : {
       outline: missing, units: [missing], rendererIncomplete: null,
-      nextRef: startRef, refs: [],
+      nextRef: startRef,
     };
   }
   const constructed = construct();
 
   // Phase 2: assign current refs only to the masked, constructed subset.
+  // Refs are assigned contiguously from refCounter, so the actor derives the
+  // valid set from nextRef; shipping an array of every ref would serialize,
+  // parse and copy one string per element for no information.
   let refCounter = startRef;
-  const refs = [];
   const nodes = [];
   const assignment = constructed.roots.slice().reverse();
   while (assignment.length) {
@@ -305,7 +307,6 @@
       refCounter += 1;
       node.ref = ref;
       node.el.setAttribute('data-rustwright-ref', ref);
-      refs.push(ref);
     }
     for (let index = node.children.length - 1; index >= 0; index -= 1) {
       if (typeof node.children[index] !== 'string') assignment.push(node.children[index]);
@@ -353,11 +354,11 @@
         incomplete: constructed.incomplete, reason: constructed.reason,
       },
       nextRef: refCounter,
-      refs,
     };
   }
 
-  // Phase 3: distill only the render tree. Constructed nodes and refs stay intact.
+  // Phase 3: distill only the render tree. Constructed nodes and their ref
+  // attributes stay intact.
   for (let index = nodes.length - 1; index >= 0; index -= 1) {
     const node = nodes[index];
     const merged = [];
@@ -434,6 +435,5 @@
     units: lines,
     rendererIncomplete,
     nextRef: refCounter,
-    refs,
   };
 }

@@ -13,7 +13,6 @@
   const root = target === null ? document.body : document.querySelector(target);
   let refCounter = startRef;
   const lines = [];
-  const refs = [];
   const trackingKey = Symbol.for('rustwright.mcp.sensitiveSnapshot');
   const tracking = globalThis[trackingKey];
   const sensitiveNodes = new Set();
@@ -175,7 +174,6 @@
         const ref = `e${refCounter}`;
         refCounter += 1;
         el.setAttribute('data-rustwright-ref', ref);
-        refs.push(ref);
         parts.push(`[ref=${ref}]`);
       }
       if (boxes) {
@@ -208,11 +206,10 @@
         : '- (snapshot target is no longer available)'],
       rendererIncomplete: null,
       nextRef: refCounter,
-      refs,
     };
   }
   walk(root, 0);
   const rendererIncomplete = lines.length >= MAX_LINES ? '- … (snapshot truncated)' : null;
   if (rendererIncomplete !== null) lines.push(rendererIncomplete);
-  return { outline: lines.join('\n'), units: lines, rendererIncomplete, nextRef: refCounter, refs };
+  return { outline: lines.join('\n'), units: lines, rendererIncomplete, nextRef: refCounter };
 }

@@ -7,6 +7,7 @@ use std::{
     fmt::{self, Write as _},
     fs,
     io::{Read as _, Write as _},
+    ops::Range,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -1380,7 +1381,7 @@ struct BrowserState {
     remote_options: Option<ConnectOptions>,
     startup_error: Option<&'static str>,
     next_ref: u64,
-    current_refs: HashSet<String>,
+    current_refs: CurrentRefs,
     response_shape: Option<ResponseShape>,
     header_state: Option<BrowserHeaderState>,
     inventory_stale: bool,
@@ -1596,7 +1597,7 @@ impl Default for BrowserState {
             remote_options: None,
             startup_error: None,
             next_ref: 0,
-            current_refs: HashSet::new(),
+            current_refs: CurrentRefs::default(),
             response_shape: None,
             header_state: None,
             inventory_stale: false,
@@ -3065,14 +3066,14 @@ impl BrowserState {
             .as_ref()
             .and_then(|shape| shape.snapshot.as_ref())
         {
-            let visible_refs = snapshot
+            let visible = snapshot
                 .units
                 .iter()
                 .take(max_items)
                 .flat_map(|line| refs_in_snapshot_line(line))
-                .collect::<HashSet<_>>();
-            self.current_refs
-                .retain(|reference| visible_refs.contains(reference));
+                .filter_map(|reference| ref_number(&reference))
+                .collect::<Vec<_>>();
+            self.current_refs.narrow_to(visible);
         }
         Ok(outline)
     }
@@ -3225,16 +3226,9 @@ impl BrowserState {
                 "snapshot ref counter regressed from {start_ref} to {next_ref}"
             )));
         }
-        self.current_refs = value
-            .get("refs")
-            .and_then(Value::as_array)
-            .map(|refs| {
-                refs.iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_else(|| (start_ref..next_ref).map(|n| format!("e{n}")).collect());
+        // The page assigns refs contiguously from the session counter, so the
+        // set is the span it reports and nothing per-ref is materialized.
+        self.current_refs.assign(start_ref, next_ref);
         self.next_ref = next_ref;
         Ok(())
     }
@@ -5914,6 +5908,58 @@ fn format_video_recording(recording: &VideoRecording) -> String {
         recording.bytes
     )
 }
+/// Refs the most recent snapshot assigned. The page assigns them contiguously
+/// from the session counter and reports only `nextRef`, so the valid set is the
+/// span rather than one string per ref: a heavy page assigns 8,005 of them, and
+/// materializing that set costs an allocation per ref on every snapshot.
+/// `visible` narrows the span when a `SnapshotLimited` answer showed only part
+/// of it, exactly as the old per-ref set was retained.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CurrentRefs {
+    /// `e{start}` through `e{next}` exclusive, as assigned by the last snapshot.
+    span: Range<u64>,
+    visible: Option<HashSet<u64>>,
+}
+
+impl CurrentRefs {
+    fn clear(&mut self) {
+        self.span = 0..0;
+        self.visible = None;
+    }
+
+    fn assign(&mut self, start: u64, next: u64) {
+        self.span = start..next;
+        self.visible = None;
+    }
+
+    fn narrow_to(&mut self, visible: impl IntoIterator<Item = u64>) {
+        self.visible = Some(visible.into_iter().collect());
+    }
+
+    fn contains(&self, reference: &str) -> bool {
+        let Some(number) = ref_number(reference) else {
+            return false;
+        };
+        match &self.visible {
+            Some(visible) => visible.contains(&number),
+            None => self.span.contains(&number),
+        }
+    }
+}
+
+/// The number in an `e{n}` ref. The page formats refs with a template literal, so
+/// a sign, padding or anything else the page cannot produce stays stale.
+fn ref_number(reference: &str) -> Option<u64> {
+    let digits = reference.strip_prefix('e')?;
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 fn refs_in_snapshot_line(line: &str) -> Vec<String> {
     if line.trim_start().starts_with("- text:") {
         return Vec::new();
@@ -6757,7 +6803,7 @@ pub fn production_form_fill_unknown_outcome_result() -> BrowserResult {
         cancellation: Arc::clone(&request.cancellation),
     });
     let mut state = BrowserState::default();
-    state.current_refs.insert("e1".to_owned());
+    state.current_refs.assign(1, 2);
     state.fill_form_native_error = Some(CoreFailureSeam {
         display: "input command may have reached the browser, but its outcome is unknown; retrying may repeat the action",
         metadata,
@@ -6793,14 +6839,14 @@ pub fn production_form_fill_safe_later_failure_result() -> BrowserResult {
     };
     let shared = ActorShared::new();
     let mut state = BrowserState::default();
-    state.current_refs = HashSet::from(["e1".to_owned(), "e2".to_owned()]);
+    state.current_refs.assign(1, 3);
     state.fill_form_native_successes = 1;
     state.fill_form_native_error = Some(CoreFailureSeam {
         display: "timed out after 25 ms",
         metadata,
     });
     state.snapshot_evaluator = Some(Box::new(|_, _| {
-        Ok(json!({ "outline": "captured", "nextRef": 1, "refs": [] }))
+        Ok(json!({ "outline": "captured", "nextRef": 1 }))
     }));
     let result = state.fill_form(&fields, &request);
     shared.complete(&request, result)
@@ -6832,13 +6878,13 @@ pub fn production_type_submit_unknown_outcome_result() -> BrowserResult {
     };
     let shared = ActorShared::new();
     let mut state = BrowserState::default();
-    state.current_refs.insert("e1".to_owned());
+    state.current_refs.assign(1, 2);
     state.type_submit_native_error = Some(CoreFailureSeam {
         display: "input command may have reached the browser, but its outcome is unknown; retrying may repeat the action",
         metadata,
     });
     state.snapshot_evaluator = Some(Box::new(|_, _| {
-        Ok(json!({ "outline": "captured", "nextRef": 1, "refs": [] }))
+        Ok(json!({ "outline": "captured", "nextRef": 1 }))
     }));
     let result = state.type_text("e1", "", true, false, true, &request);
     shared.complete(&request, result)
@@ -6870,13 +6916,13 @@ pub fn production_type_submit_safe_failure_result() -> BrowserResult {
     };
     let shared = ActorShared::new();
     let mut state = BrowserState::default();
-    state.current_refs.insert("e1".to_owned());
+    state.current_refs.assign(1, 2);
     state.type_submit_native_error = Some(CoreFailureSeam {
         display: "timed out after 25 ms",
         metadata,
     });
     state.snapshot_evaluator = Some(Box::new(|_, _| {
-        Ok(json!({ "outline": "captured", "nextRef": 1, "refs": [] }))
+        Ok(json!({ "outline": "captured", "nextRef": 1 }))
     }));
     let result = state.type_text("e1", "", true, false, true, &request);
     shared.complete(&request, result)
@@ -8220,7 +8266,7 @@ mod tests {
                 config,
                 snapshot_evaluator: Some(Box::new(move |script, _input| {
                     *capture.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(script);
-                    Ok(json!({ "outline": "captured", "nextRef": 1, "refs": [] }))
+                    Ok(json!({ "outline": "captured", "nextRef": 1 }))
                 })),
                 ..BrowserState::default()
             };
@@ -8244,6 +8290,124 @@ mod tests {
             assert_eq!(value["outline"], "captured");
             assert_eq!(start_ref, 1);
             assert_eq!(*captured.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), Some(expected));
+        }
+    }
+
+    #[test]
+    fn current_refs_is_the_reported_span_and_only_its_numbers_are_live() {
+        let mut refs = CurrentRefs::default();
+        assert_eq!(refs, CurrentRefs::default());
+        assert!(!refs.contains("e1"));
+        refs.assign(1, 4);
+        assert_ne!(refs, CurrentRefs::default());
+        for reference in ["e1", "e2", "e3"] {
+            assert!(refs.contains(reference));
+        }
+        for stale in ["e0", "e4", "e01", "e+1", "e1x", "E1", "e", "", "ref=e2"] {
+            assert!(!refs.contains(stale), "{stale} must stay stale");
+        }
+        refs.narrow_to([1, 3]);
+        assert!(refs.contains("e1") && refs.contains("e3"));
+        assert!(
+            !refs.contains("e2"),
+            "a narrowed view must drop refs it did not show"
+        );
+        refs.assign(5, 6);
+        assert!(refs.contains("e5"));
+        assert!(
+            !refs.contains("e1"),
+            "a new snapshot replaces the narrowed view"
+        );
+        refs.clear();
+        assert_eq!(refs, CurrentRefs::default());
+        assert!(!refs.contains("e5"));
+    }
+
+    #[test]
+    fn a_large_snapshot_commits_its_refs_without_materializing_them() {
+        const REFS: u64 = 8_005;
+        let mut units = Vec::with_capacity(1_202);
+        units.push("- main".to_owned());
+        for index in 0..1_200 {
+            units.push(format!("  - button \"row {index}\" [ref=e{}]", index + 1));
+        }
+        let mut payload = Some(json!({
+            "units": units,
+            "nextRef": 1 + REFS,
+            "rendererIncomplete": null,
+        }));
+        let mut state = BrowserState {
+            snapshot_evaluator: Some(Box::new(move |_, _| {
+                payload
+                    .take()
+                    .ok_or_else(|| BrowserError::Message("snapshot evaluated twice".to_owned()))
+            })),
+            ..BrowserState::default()
+        };
+        let (reply, _response) = oneshot::channel();
+        let request = ActorRequest {
+            request_id: request_id(48_001),
+            op: BrowserOp::Snapshot {
+                target: None,
+                depth: None,
+                boxes: false,
+            },
+            cancellation: Arc::new(CommandCancellation::new()),
+            deadline: Instant::now() + Duration::from_secs(5),
+            timeout_ms: 5_000,
+            reply,
+        };
+        let (result, allocations) = allocation_counter::count_calls(|| {
+            state.snapshot_options(&request, None, None, false, None, None, None)
+        });
+        let outline = result.expect("the snapshot structure must commit");
+        assert!(
+            allocations <= 24,
+            "committing an {REFS}-ref snapshot cost {allocations} allocations; per-ref state came back"
+        );
+        assert!(outline.starts_with("- main"));
+        assert!(state.current_refs.contains("e1"));
+        assert!(state.current_refs.contains("e8005"));
+        assert!(!state.current_refs.contains("e8006"));
+        assert_eq!(state.next_ref, 1 + REFS);
+    }
+
+    #[test]
+    fn a_limited_snapshot_narrows_the_live_refs_to_the_lines_it_shows() {
+        let mut payload = Some(json!({
+            "units": [
+                "- main",
+                "  - button \"Go\" [ref=e3]",
+                "  - link \"More\" [ref=e4]",
+                "  - text: tail",
+            ],
+            "nextRef": 5,
+            "rendererIncomplete": null,
+        }));
+        let mut state = BrowserState {
+            snapshot_evaluator: Some(Box::new(move |_, _| {
+                payload
+                    .take()
+                    .ok_or_else(|| BrowserError::Message("snapshot evaluated twice".to_owned()))
+            })),
+            ..BrowserState::default()
+        };
+        let (reply, _response) = oneshot::channel();
+        let request = ActorRequest {
+            request_id: request_id(48_002),
+            op: BrowserOp::SnapshotLimited { max_items: 2 },
+            cancellation: Arc::new(CommandCancellation::new()),
+            deadline: Instant::now() + Duration::from_secs(5),
+            timeout_ms: 5_000,
+            reply,
+        };
+        state.limited_snapshot(2, &request).expect("limited snapshot");
+        assert!(state.current_refs.contains("e3"));
+        for stale in ["e1", "e2", "e4"] {
+            assert!(
+                !state.current_refs.contains(stale),
+                "{stale} was not shown by the limited answer and must be stale"
+            );
         }
     }
 
@@ -9610,7 +9774,7 @@ mod tests {
     #[test]
     fn failed_post_click_snapshot_leaves_old_ref_stale() {
         let mut state = BrowserState::default();
-        state.current_refs.insert("e7".to_owned());
+        state.current_refs.assign(7, 8);
         let dispatches = std::cell::Cell::new(0);
 
         let result = state.dispatch_ref_action(
@@ -9631,7 +9795,7 @@ mod tests {
                 "post-click snapshot failed".to_owned()
             ))
         );
-        assert!(state.current_refs.is_empty());
+        assert_eq!(state.current_refs, CurrentRefs::default());
 
         let retry = state.dispatch_ref_action(
             "e7",
@@ -9748,9 +9912,7 @@ mod tests {
     fn drag_ref_pair_rejects_stale_start_and_end_before_dispatch() {
         for (start, end, stale) in [("e9", "e2", "e9"), ("e1", "e9", "e9")] {
             let mut state = BrowserState::default();
-            state
-                .current_refs
-                .extend(["e1".to_owned(), "e2".to_owned()]);
+            state.current_refs.assign(1, 3);
             let dispatches = std::cell::Cell::new(0);
             let result = state.dispatch_ref_pair_action(
                 start,
@@ -9769,7 +9931,10 @@ mod tests {
             assert_eq!(dispatches.get(), 0);
             assert_eq!(
                 state.current_refs,
-                HashSet::from(["e1".to_owned(), "e2".to_owned()])
+                CurrentRefs {
+                    span: 1..3,
+                    visible: None,
+                }
             );
         }
     }
@@ -14261,7 +14426,7 @@ mod tests {
             .expect("submit final-character type");
         let request = shared.next().expect("take final-character type");
         let mut state = BrowserState::default();
-        state.current_refs.insert("e1".to_owned());
+        state.current_refs.assign(1, 2);
         let full_text_delivered = std::cell::Cell::new(false);
         let cancellation_won = std::cell::Cell::new(false);
 
@@ -14459,8 +14624,7 @@ mod tests {
         // still recognise the expiry, or the partial-fill detail is dropped in
         // precisely the case the deadline is what stopped the fill.
         let mut state = BrowserState::default();
-        state.current_refs.insert("e1".to_owned());
-        state.current_refs.insert("e2".to_owned());
+        state.current_refs.assign(1, 3);
         let fields = || {
             vec![
                 FillField {
@@ -14948,7 +15112,7 @@ mod tests {
     #[test]
     fn ref_type_and_text_reject_unknown_and_stale_ids() {
         let mut state = BrowserState::default();
-        state.current_refs.insert("e1".to_owned());
+        state.current_refs.assign(1, 2);
         let (reply, _response) = oneshot::channel();
         let request = ActorRequest {
             request_id: request_id(65_000),
@@ -14972,7 +15136,7 @@ mod tests {
                 if message.contains("unknown or stale ref e999999")
         ));
 
-        state.current_refs = HashSet::from(["e2".to_owned()]);
+        state.current_refs.assign(2, 3);
         let stale = state.type_text("e1", "not typed", false, false, true, &request);
         assert!(matches!(
             stale,
