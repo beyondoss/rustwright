@@ -270,17 +270,28 @@ fn tool_wire_serialized(text: &str, id: &RequestId, class: ToolClass) -> usize {
 }
 
 fn json_string_encoded_len(text: &str) -> usize {
-    // Match serde_json's default string encoding: quotes, two-byte short
-    // escapes, and `\u00XX` for the remaining control bytes.
-    let mut len = 2;
+    2 + json_content_encoded_len(text).0
+}
+
+/// Encoded length of a string's content and its newline count.
+///
+/// The encoding matches serde_json's default: quotes, two-byte short escapes,
+/// and `\u00XX` for the remaining control bytes. The newline count rides along
+/// because the line budget counts the same bytes.
+fn json_content_encoded_len(text: &str) -> (usize, usize) {
+    let mut len = 0;
+    let mut newlines = 0;
     for byte in text.as_bytes() {
         len += match byte {
             b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
             0x00..=0x1F => 6,
             _ => 1,
         };
+        if *byte == b'\n' {
+            newlines += 1;
+        }
     }
-    len
+    (len, newlines)
 }
 
 fn tool_wire(text: &str, id: &RequestId, class: ToolClass) -> usize {
@@ -998,24 +1009,97 @@ fn shape_generic(
     class: ToolClass,
     budget: ResponseBudget,
 ) -> Option<String> {
-    maximize_prefix(text, id, class, budget, |prefix| {
-        let cut = if text.contains('\n') {
-            complete_lines(prefix).len()
+    // The answer is the longest line-bounded prefix that fits. A candidate used
+    // to be materialised and serialized to decide that (about 17 copies of the
+    // pre-shaping text to deliver 9 KB). Fit depends only on the encoded length
+    // and the line count, so the search measures those over slices and writes
+    // the answer once, at the chosen cut.
+    let multiline = text.contains('\n');
+    let frame_without_text = tool_wire_serialized("", id, class).saturating_sub(2);
+    let mut low = 0;
+    let mut high = text.len();
+    let mut best_cut = None;
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        let index = utf8_floor(text, middle);
+        let cut = if multiline {
+            complete_lines(&text[..index]).len()
         } else {
-            prefix.len()
+            index
         };
-        let omitted = text.len() - cut;
-        if omitted == 0 {
-            text.to_owned()
-        } else if cut == 0 {
-            format!("[Response shortened; {omitted} bytes omitted.]")
+        if generic_candidate_fits(text, cut, frame_without_text, budget) {
+            best_cut = Some(cut);
+            low = middle.saturating_add(1);
+        } else if middle == 0 {
+            break;
         } else {
-            format!(
-                "{}\n[Response shortened; {omitted} bytes omitted.]",
-                text[..cut].trim_end_matches(['\r', '\n'])
-            )
+            high = middle - 1;
         }
-    })
+    }
+    Some(generic_candidate(text, best_cut.unwrap_or(0)))
+}
+
+/// Whether the answer for `cut` fits, measured without building it.
+fn generic_candidate_fits(
+    text: &str,
+    cut: usize,
+    frame_without_text: usize,
+    budget: ResponseBudget,
+) -> bool {
+    let omitted = text.len() - cut;
+    let (content, lines) = if omitted == 0 {
+        let (content, newlines) = json_content_encoded_len(text);
+        (content, decoded_lines_from_newlines(text, newlines))
+    } else if cut == 0 {
+        (shortened_notice_len(omitted), 1)
+    } else {
+        let (content, newlines) =
+            json_content_encoded_len(text[..cut].trim_end_matches(['\r', '\n']));
+        // One newline separator (two encoded bytes) then the ASCII notice, and
+        // the notice's line makes one more line than the trimmed prefix has.
+        (content + 2 + shortened_notice_len(omitted), newlines + 2)
+    };
+    let wire = frame_without_text.saturating_add(2).saturating_add(content);
+    budget.max_bytes.is_none_or(|limit| wire <= limit)
+        && budget.max_lines.is_none_or(|limit| lines <= limit)
+}
+
+fn decoded_lines_from_newlines(text: &str, newlines: usize) -> usize {
+    if text.is_empty() {
+        1
+    } else if text.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+fn shortened_notice(omitted: usize) -> String {
+    format!("[Response shortened; {omitted} bytes omitted.]")
+}
+
+fn shortened_notice_len(omitted: usize) -> usize {
+    // "[Response shortened; " + decimal digits + " bytes omitted.]", all ASCII.
+    "[Response shortened; ".len()
+        + omitted
+            .checked_ilog10()
+            .map_or(1, |digits| digits as usize + 1)
+        + " bytes omitted.]".len()
+}
+
+fn generic_candidate(text: &str, cut: usize) -> String {
+    let omitted = text.len() - cut;
+    if omitted == 0 {
+        text.to_owned()
+    } else if cut == 0 {
+        shortened_notice(omitted)
+    } else {
+        format!(
+            "{}\n{}",
+            text[..cut].trim_end_matches(['\r', '\n']),
+            shortened_notice(omitted)
+        )
+    }
 }
 
 /// Find the largest `keep` whose answer fits, writing every candidate into one
@@ -1107,6 +1191,158 @@ mod tests {
         ResponseBudget {
             max_bytes: Some(bytes),
             max_lines: Some(lines),
+        }
+    }
+
+    fn generic_shaping_corpus() -> Vec<String> {
+        let line = "INFO file:///fixture/console.html:23 tick 991 1982 Object\n";
+        vec![
+            String::new(),
+            "a".to_owned(),
+            "no newlines at all ".repeat(600),
+            "x".repeat(40_000),
+            "\n".repeat(30),
+            format!("{line}").repeat(1_000),
+            "a\n".repeat(40),
+            "a\r\n".repeat(300),
+            "日本語 text\n".repeat(200),
+            "\"quoted\" \\ backslash \u{1} control\n".repeat(50),
+            format!("{}\n", "z".repeat(8_960)),
+            "é".repeat(3_000),
+            "mixed\r\nlines\nand\rreturns".to_owned(),
+        ]
+    }
+
+    fn reference_shape_generic(
+        text: &str,
+        id: &RequestId,
+        class: ToolClass,
+        budget: ResponseBudget,
+    ) -> String {
+        maximize_prefix(text, id, class, budget, |prefix| {
+            let cut = if text.contains('\n') {
+                complete_lines(prefix).len()
+            } else {
+                prefix.len()
+            };
+            let omitted = text.len() - cut;
+            if omitted == 0 {
+                text.to_owned()
+            } else if cut == 0 {
+                format!("[Response shortened; {omitted} bytes omitted.]")
+            } else {
+                format!(
+                    "{}\n[Response shortened; {omitted} bytes omitted.]",
+                    text[..cut].trim_end_matches(['\r', '\n'])
+                )
+            }
+        })
+        .expect("reference generic answer")
+    }
+
+    #[test]
+    fn generic_shaping_matches_the_rebuild_per_candidate_reference() {
+        let id = RequestId::Number(7);
+        let budgets = [
+            budget(9 * 1024, 200),
+            budget(4096, 16),
+            budget(1024, 4),
+            budget(128, 2),
+            budget(16, 1),
+            budget(0, 0),
+            ResponseBudget {
+                max_bytes: None,
+                max_lines: None,
+            },
+            ResponseBudget {
+                max_bytes: Some(2048),
+                max_lines: None,
+            },
+            ResponseBudget {
+                max_bytes: None,
+                max_lines: Some(3),
+            },
+        ];
+        for text in generic_shaping_corpus() {
+            for budget in budgets {
+                let answer =
+                    shape_generic(&text, &id, ToolClass::Success, budget).expect("generic answer");
+                assert_eq!(
+                    answer,
+                    reference_shape_generic(&text, &id, ToolClass::Success, budget),
+                    "generic shaping changed for {} bytes at {budget:?}",
+                    text.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generic_candidate_fit_model_matches_the_serializer() {
+        // The search decides fit from the encoded length and line count without
+        // building the answer. Every probe must agree with the real serializer,
+        // including the notice-only and full-text shapes.
+        let id = RequestId::Number(8);
+        let budgets = [budget(9 * 1024, 200), budget(4096, 16), budget(64, 2)];
+        for text in generic_shaping_corpus() {
+            let mut cuts = vec![
+                0,
+                1,
+                text.len() / 3,
+                text.len() / 2,
+                text.len().saturating_sub(1),
+                text.len(),
+            ];
+            cuts.extend(text.match_indices('\n').map(|(index, _)| index).take(32));
+            for cut in cuts {
+                let cut = utf8_floor(&text, cut.min(text.len()));
+                let candidate = generic_candidate(&text, cut);
+                let frame = tool_wire_serialized("", &id, ToolClass::Success).saturating_sub(2);
+                for budget in budgets {
+                    assert_eq!(
+                        generic_candidate_fits(&text, cut, frame, budget),
+                        tool_fits(&candidate, &id, ToolClass::Success, budget),
+                        "fit model diverged for {} bytes at cut {cut} ({budget:?})",
+                        text.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shortened_notice_length_matches_the_rendered_notice() {
+        for omitted in [
+            1, 9, 10, 11, 99, 100, 999, 1_000, 40_000, 999_999, 10_000_000,
+        ] {
+            assert_eq!(
+                shortened_notice_len(omitted),
+                json_string_encoded_len(&shortened_notice(omitted)) - 2,
+                "notice length model diverged at {omitted}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_shaping_writes_the_answer_once_not_per_candidate() {
+        // The fit check used to build and serialize every probe: 86 allocations
+        // and ~380 KB of prefix copies for a 39 KB answer cut to 9 KB. The bound
+        // is what protects the work removal; rebuilding per candidate fails it.
+        const GENERIC_ALLOCATIONS: u64 = 8;
+        let text = "INFO file:///fixture/console.html:23 tick 991 1982 Object\n".repeat(1_000);
+        let id = RequestId::Number(9);
+        for budget in [budget(9 * 1024, 200), budget(4096, 60)] {
+            let (answer, calls) = crate::allocation_counter::count_calls(|| {
+                shape_generic(&text, &id, ToolClass::Success, budget)
+            });
+            let answer = answer.expect("generic answer");
+            assert!(answer.len() > 3_000, "the measured answer collapsed");
+            assert!(
+                calls <= GENERIC_ALLOCATIONS,
+                "shaping a {} byte generic answer cost {calls} allocations; \
+                 the candidate is being built per probe again",
+                text.len()
+            );
         }
     }
 
