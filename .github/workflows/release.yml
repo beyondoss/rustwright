@@ -153,13 +153,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The instrumented binary links the profiling runtime of whichever Xcode
+          # The instrumented binary links the profiling runtime of whichever clang
           # drives the link, and its version has to match rustc's instrumentation.
-          # The image default moved to Xcode 26, whose runtime no longer matches
-          # (training writes no .profraw at all), so build with the Xcode v0.3.7 used.
-          sudo xcode-select -s /Applications/Xcode_16.4.app
+          # Selecting the developer dir alone left `cc` on the image's Command Line
+          # Tools (Apple clang 17, no .profraw written), so pin the compiler at the
+          # PATH level too: the same Xcode v0.3.7 was built with.
+          xcode=/Applications/Xcode_16.4.app
+          sudo xcode-select -s "$xcode"
+          export PATH="$xcode/usr/bin:$PATH"
+          export CC="$xcode/usr/bin/clang" CXX="$xcode/usr/bin/clang++" AR="$xcode/usr/bin/ar"
+          echo "$xcode/usr/bin" >> "$GITHUB_PATH"
+          for name in CC CXX AR; do echo "${name}=${!name}" >> "$GITHUB_ENV"; done
           xcode-select -p
+          command -v cc
           cc --version | head -1
+          xcrun --find clang
 
       - name: Build ${{ matrix.crate }} (${{ matrix.target }})
         shell: bash
