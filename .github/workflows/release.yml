@@ -33,7 +33,7 @@ env:
   RUSTWRIGHT_RUST_TOOLCHAIN: "1.100.1"
   # Newest first; the resolver keeps the first one whose instrumented binary
   # writes a .profraw against the Xcode clang runtime on the runner.
-  RUSTWRIGHT_PGO_TOOLCHAIN_CANDIDATES: "1.99 1.98 1.97 1.96"
+  RUSTWRIGHT_PGO_TOOLCHAIN_CANDIDATES: "1.99 1.98 1.97 1.96 1.95"
 
 jobs:
   build:
@@ -183,11 +183,13 @@ jobs:
               continue
             fi
             LLVM_PROFILE_FILE="${dir}/probe-%p.profraw" "${dir}/probe" 2>"${dir}/stderr" || true
-            if ! ls "$dir"/*.profraw >/dev/null 2>&1; then
-              echo "==> ${version}: $(head -1 "${dir}/stderr")"
+            # A rejected profile still leaves a file behind, so require a non-empty
+            # .profraw *and* no version error before accepting a candidate.
+            profraw="$(find "$dir" -name '*.profraw' -size +0 | head -1)"
+            echo "==> ${version}: $(rustc "+${version}" --version), profraw=${profraw:-none}, stderr=$(head -1 "${dir}/stderr")"
+            if [ -z "$profraw" ] || grep -q "version mismatch" "${dir}/stderr"; then
               continue
             fi
-            echo "==> ${version}: wrote a .profraw ($(rustc "+${version}" --version))"
             chosen="$version"
             break
           done
