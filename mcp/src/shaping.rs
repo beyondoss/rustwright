@@ -1210,6 +1210,8 @@ mod tests {
             format!("{}\n", "z".repeat(8_960)),
             "é".repeat(3_000),
             "mixed\r\nlines\nand\rreturns".to_owned(),
+            witness_text(),
+            "a".to_owned(),
         ]
     }
 
@@ -1250,6 +1252,12 @@ mod tests {
             budget(128, 2),
             budget(16, 1),
             budget(0, 0),
+            budget(7_830, 200),
+            budget(7_831, 200),
+            budget(92, 16),
+            budget(120, 16),
+            budget(128, 16),
+            budget(129, 16),
             ResponseBudget {
                 max_bytes: None,
                 max_lines: None,
@@ -1949,12 +1957,143 @@ mod tests {
         }
     }
 
+    /// The cut an answer was built at, recovered from its shortening notice.
+    fn answer_cut(text: &str, answer: &str) -> Option<usize> {
+        if answer == text {
+            return Some(text.len());
+        }
+        let notice = answer.rsplit_once('\n')?.1;
+        let digits = notice
+            .strip_prefix("[Response shortened; ")?
+            .split_once(' ')?
+            .0;
+        Some(text.len() - digits.parse::<usize>().ok()?)
+    }
+
+    /// The longest line-bounded cut whose answer fits, scanning every candidate
+    /// the search can pick in a multiline text: the start of each line.
+    fn max_fitting_line_cut(
+        text: &str,
+        id: &RequestId,
+        class: ToolClass,
+        budget: ResponseBudget,
+    ) -> usize {
+        assert!(text.contains('\n'));
+        let frame = tool_wire_serialized("", id, class).saturating_sub(2);
+        let mut cuts = vec![0];
+        cuts.extend(text.match_indices('\n').map(|(index, _)| index));
+        cuts.into_iter()
+            .filter(|cut| generic_candidate_fits(text, *cut, frame, budget))
+            .max()
+            .unwrap_or(0)
+    }
+
     #[test]
     fn generic_is_utf8_safe_and_maximal_at_boundary() {
         let id = RequestId::Number(9);
         let shaped = shape_tool_text("other", "🙂".repeat(3000), false, &id, budget(4096, 16));
         assert!(std::str::from_utf8(shaped.as_bytes()).is_ok());
         assert!(tool_wire(&shaped, &id, ToolClass::Success) <= 4096);
+
+        // Maximality. A single line is cut at the last byte that fits, so the
+        // next byte must not fit; a multiline text is cut at a line start, so
+        // the answer must be the longest fitting line cut. Either way, cutting
+        // one byte or one line earlier is not the answer.
+        let fixtures = [
+            "x".repeat(12_000),
+            (0..1_500)
+                .map(|index| format!("row {index:03} payload\n"))
+                .collect::<String>(),
+        ];
+        for text in fixtures {
+            let frame = tool_wire_serialized("", &id, ToolClass::Success).saturating_sub(2);
+            for budget in [budget(4096, 16), budget(9216, 200), budget(2048, 8)] {
+                let answer =
+                    shape_generic(&text, &id, ToolClass::Success, budget).expect("generic answer");
+                assert_eq!(
+                    answer,
+                    reference_shape_generic(&text, &id, ToolClass::Success, budget)
+                );
+                let cut = answer_cut(&text, &answer).expect("truncated answer");
+                assert!(generic_candidate_fits(&text, cut, frame, budget));
+                if text.contains('\n') {
+                    let longest = max_fitting_line_cut(&text, &id, ToolClass::Success, budget);
+                    assert_eq!(
+                        cut, longest,
+                        "the answer is not the longest fitting line cut"
+                    );
+                    assert!(cut > 0 && cut < text.len());
+                } else {
+                    let one_byte_later = utf8_floor(&text, cut + 1);
+                    assert_eq!(one_byte_later, cut + 1, "the probe must advance one byte");
+                    assert!(
+                        !generic_candidate_fits(&text, one_byte_later, frame, budget),
+                        "one byte more also fits, so the answer was cut short"
+                    );
+                }
+            }
+        }
+    }
+
+    fn witness_text() -> String {
+        let mut text = String::new();
+        for index in 0..70 {
+            text.push_str(&format!("row {index:03} "));
+            text.push_str(&"y".repeat(100));
+            text.push('\n');
+        }
+        text.push('\n');
+        text.push_str(&"t".repeat(998));
+        text
+    }
+
+    #[test]
+    fn generic_shaping_freezes_the_blank_line_non_monotone_witness() {
+        // At a blank line two adjacent candidates render identical content and
+        // their omitted counts differ by one, so the later candidate is a byte
+        // cheaper: the binary search takes it where a stop-at-first-failure walk
+        // stops one 108-byte line earlier. Both budgets deliver the same answer.
+        let id = RequestId::Number(10);
+        let text = witness_text();
+        assert_eq!(text.len(), 8_629);
+        // One byte less budget loses 108 bytes: the search misses the cut past
+        // the blank line and falls back to the cut before it. A walk from the
+        // first candidate up does not, so this pair pins the search's answer.
+        for (max_bytes, expected_len, expected_cut) in
+            [(7_830, 7_562, 7_520), (7_831, 7_670, 7_630)]
+        {
+            let budget = budget(max_bytes, 200);
+            let answer =
+                shape_generic(&text, &id, ToolClass::Success, budget).expect("generic answer");
+            assert_eq!(
+                answer.len(),
+                expected_len,
+                "witness answer changed at {max_bytes}"
+            );
+            assert_eq!(
+                answer,
+                reference_shape_generic(&text, &id, ToolClass::Success, budget)
+            );
+            let cut = answer_cut(&text, &answer).expect("truncated answer");
+            assert_eq!(cut, expected_cut);
+        }
+    }
+
+    #[test]
+    fn generic_shaping_freezes_the_sub_floor_notice_only_answer() {
+        // Below the 4,096-byte config floor the search breaks out at `middle == 0`
+        // without probing `m = 1`, so the one-byte text is never tried even when
+        // it fits. Freeze that; a rewrite that "fixes" it is a behavior change.
+        let id = RequestId::Number(11);
+        assert_eq!(tool_wire("a", &id, ToolClass::Success), 92);
+        for max_bytes in 92..=128 {
+            let answer =
+                shape_generic("a", &id, ToolClass::Success, budget(max_bytes, 16)).expect("answer");
+            assert_eq!(
+                answer, "[Response shortened; 1 bytes omitted.]",
+                "sub-floor answer changed at {max_bytes}"
+            );
+        }
     }
 
     #[test]
