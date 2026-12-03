@@ -487,34 +487,12 @@ impl FileChooser {
     }
 }
 
-/// Source location attached to a console record by Chromium.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConsoleLocation {
-    pub url: String,
-    pub line_number: u64,
-    pub column_number: u64,
-}
-
-/// One captured console API call.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ConsoleRecord {
-    pub message_type: String,
-    pub text: String,
-    pub args: Vec<Value>,
-    pub location: Option<ConsoleLocation>,
-    /// First stack frame with a Chromium-attributed URL, falling back to the
-    /// raw top frame when every frame is anonymous.
-    pub attributed_location: Option<ConsoleLocation>,
-    pub navigation_epoch: u64,
-}
-
-/// A bounded console-record read result.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ConsoleRecords {
-    pub records: Vec<ConsoleRecord>,
-    pub navigation_epoch: u64,
-    pub evicted: u64,
-}
+pub use rustwright_core::{
+    RustwrightConsoleLocation as ConsoleLocation, RustwrightConsoleRecord as ConsoleRecord,
+    RustwrightConsoleRecords as ConsoleRecords,
+    RustwrightConsoleSeverityCounts as ConsoleSeverityCounts,
+    RustwrightSharedConsoleRecords as SharedConsoleRecords,
+};
 
 /// One captured request/response lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -702,35 +680,31 @@ impl Page {
         include_previous_navigations: bool,
         clear: bool,
     ) -> Result<ConsoleRecords> {
-        let records = self
-            .inner
-            .console_records(include_previous_navigations, clear)?;
-        Ok(ConsoleRecords {
-            records: records
-                .records
-                .into_iter()
-                .map(|record| ConsoleRecord {
-                    message_type: record.message_type,
-                    text: record.text,
-                    args: record.args,
-                    location: record.location.map(|location| ConsoleLocation {
-                        url: location.url,
-                        line_number: location.line_number,
-                        column_number: location.column_number,
-                    }),
-                    attributed_location: record.attributed_location.map(|location| {
-                        ConsoleLocation {
-                            url: location.url,
-                            line_number: location.line_number,
-                            column_number: location.column_number,
-                        }
-                    }),
-                    navigation_epoch: record.navigation_epoch,
-                })
-                .collect(),
-            navigation_epoch: records.navigation_epoch,
-            evicted: records.evicted,
-        })
+        self.inner
+            .console_records(include_previous_navigations, clear)
+    }
+
+    /// Read the page's bounded console-record ring as shared handles.
+    ///
+    /// Scope, clearing, epoch, and eviction semantics match
+    /// [`Page::console_records`]; the ring keeps ownership of each record, so a
+    /// read costs a refcount bump instead of a copy of the argument tree.
+    pub fn console_records_shared(
+        &self,
+        include_previous_navigations: bool,
+        clear: bool,
+    ) -> Result<SharedConsoleRecords> {
+        self.inner
+            .console_records_shared(include_previous_navigations, clear)
+    }
+
+    /// Count errors and warnings in the retained console ring without copying it.
+    pub fn console_severity_counts(
+        &self,
+        include_previous_navigations: bool,
+    ) -> Result<ConsoleSeverityCounts> {
+        self.inner
+            .console_severity_counts(include_previous_navigations)
     }
 
     /// Arm console capture without reading or clearing retained records.

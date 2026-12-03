@@ -30434,7 +30434,7 @@ enum NavigationEpochTransition {
 struct ConsoleRecordStore {
     navigation_epoch: u64,
     accepted_navigation_epochs: AcceptedNavigationEpochs,
-    records: VecDeque<RustwrightConsoleRecord>,
+    records: VecDeque<Arc<RustwrightConsoleRecord>>,
     evictions_by_epoch: HashMap<u64, u64>,
     evictions_total: u64,
 }
@@ -30510,12 +30510,76 @@ impl ConsoleRecordStore {
                 self.evictions_total = self.evictions_total.saturating_add(1);
             }
         }
-        self.records.push_back(record);
+        self.records.push_back(Arc::new(record));
     }
 
     fn prune_navigation_epochs_through(&mut self, low_water_mark: u64) {
         self.accepted_navigation_epochs
             .prune_through(low_water_mark);
+    }
+
+    fn selected_records(
+        &self,
+        include_previous_navigations: bool,
+    ) -> impl Iterator<Item = &Arc<RustwrightConsoleRecord>> {
+        let navigation_epoch = self.navigation_epoch;
+        self.records.iter().filter(move |record| {
+            include_previous_navigations || record.navigation_epoch == navigation_epoch
+        })
+    }
+
+    fn evicted_count(&self, include_previous_navigations: bool) -> u64 {
+        if include_previous_navigations {
+            self.evictions_total
+        } else {
+            self.evictions_by_epoch
+                .get(&self.navigation_epoch)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    fn clear_scope(&mut self, include_previous_navigations: bool) {
+        let navigation_epoch = self.navigation_epoch;
+        if include_previous_navigations {
+            self.records.clear();
+            self.evictions_by_epoch.clear();
+            self.evictions_total = 0;
+        } else {
+            self.records
+                .retain(|record| record.navigation_epoch != navigation_epoch);
+            let removed = self
+                .evictions_by_epoch
+                .remove(&navigation_epoch)
+                .unwrap_or(0);
+            self.evictions_total = self.evictions_total.saturating_sub(removed);
+        }
+    }
+
+    /// Read retained records as shared handles.
+    ///
+    /// The ring keeps ownership, so a read costs one refcount bump per record.
+    /// Records are immutable once pushed, so a reader sees exactly the bytes an
+    /// owned copy would have captured, without copying the argument tree.
+    fn read_shared(
+        &mut self,
+        include_previous_navigations: bool,
+        clear: bool,
+    ) -> RustwrightSharedConsoleRecords {
+        let navigation_epoch = self.navigation_epoch;
+        let records = self
+            .selected_records(include_previous_navigations)
+            .cloned()
+            .collect::<Vec<_>>();
+        let evicted = self.evicted_count(include_previous_navigations);
+        if clear {
+            self.clear_scope(include_previous_navigations);
+        }
+        RustwrightSharedConsoleRecords {
+            records,
+            navigation_epoch,
+            evicted,
+        }
     }
 
     fn read(
@@ -30525,41 +30589,33 @@ impl ConsoleRecordStore {
     ) -> RustwrightConsoleRecords {
         let navigation_epoch = self.navigation_epoch;
         let records = self
-            .records
-            .iter()
-            .filter(|record| {
-                include_previous_navigations || record.navigation_epoch == navigation_epoch
-            })
-            .cloned()
+            .selected_records(include_previous_navigations)
+            .map(|record| (**record).clone())
             .collect::<Vec<_>>();
-        let evicted = if include_previous_navigations {
-            self.evictions_total
-        } else {
-            self.evictions_by_epoch
-                .get(&navigation_epoch)
-                .copied()
-                .unwrap_or(0)
-        };
+        let evicted = self.evicted_count(include_previous_navigations);
         if clear {
-            if include_previous_navigations {
-                self.records.clear();
-                self.evictions_by_epoch.clear();
-                self.evictions_total = 0;
-            } else {
-                self.records
-                    .retain(|record| record.navigation_epoch != navigation_epoch);
-                let removed = self
-                    .evictions_by_epoch
-                    .remove(&navigation_epoch)
-                    .unwrap_or(0);
-                self.evictions_total = self.evictions_total.saturating_sub(removed);
-            }
+            self.clear_scope(include_previous_navigations);
         }
         RustwrightConsoleRecords {
             records,
             navigation_epoch,
             evicted,
         }
+    }
+
+    fn severity_counts(
+        &self,
+        include_previous_navigations: bool,
+    ) -> RustwrightConsoleSeverityCounts {
+        let mut counts = RustwrightConsoleSeverityCounts::default();
+        for record in self.selected_records(include_previous_navigations) {
+            match record.message_type.as_str() {
+                "error" | "assert" => counts.errors += 1,
+                "warning" | "warn" => counts.warnings += 1,
+                _ => {}
+            }
+        }
+        counts
     }
 }
 
@@ -46449,6 +46505,29 @@ pub struct RustwrightConsoleRecords {
     pub evicted: u64,
 }
 
+/// A bounded console-record read result that shares the retained records.
+///
+/// The ring keeps ownership; the read returns refcount bumps instead of copies.
+/// A record is immutable once retained, so the shared bytes are the retained
+/// bytes. A record evicted after the read stays alive for as long as the result
+/// does, exactly as an owned copy would.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RustwrightSharedConsoleRecords {
+    pub records: Vec<Arc<RustwrightConsoleRecord>>,
+    pub navigation_epoch: u64,
+    pub evicted: u64,
+}
+
+/// Error and warning counts for the retention ring's selected scope.
+///
+/// Counting walks the retained records in place, so a caller that only needs
+/// the counts never materialises a copy of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RustwrightConsoleSeverityCounts {
+    pub errors: u64,
+    pub warnings: u64,
+}
+
 /// Maximum number of request lifecycle records retained for one page.
 ///
 /// The ring evicts oldest-first and keeps per-navigation eviction counts.
@@ -47214,6 +47293,52 @@ impl RustwrightPage {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .read(include_previous_navigations, clear);
             Ok(records)
+        })
+    }
+
+    /// Read captured console records as shared handles.
+    ///
+    /// Scope, clearing, epoch, and eviction semantics are identical to
+    /// [`RustwrightPage::console_records`]; the difference is ownership. The
+    /// ring keeps the records and each result entry is a refcount bump, so a
+    /// read does not copy the argument tree of every retained record.
+    pub fn console_records_shared(
+        &self,
+        include_previous_navigations: bool,
+        clear: bool,
+    ) -> RwResult<RustwrightSharedConsoleRecords> {
+        let page = Arc::clone(&self.inner);
+        let browser = Arc::clone(&page.browser);
+        browser.block_on(async move {
+            enable_console_capture(&page, Duration::from_secs(5)).await?;
+            let records = page
+                .console_records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .read_shared(include_previous_navigations, clear);
+            Ok(records)
+        })
+    }
+
+    /// Count errors and warnings in the retained console ring.
+    ///
+    /// The counts cover the same scope [`RustwrightPage::console_records`]
+    /// would return for the same `include_previous_navigations` value, and the
+    /// walk happens in place: no record is copied.
+    pub fn console_severity_counts(
+        &self,
+        include_previous_navigations: bool,
+    ) -> RwResult<RustwrightConsoleSeverityCounts> {
+        let page = Arc::clone(&self.inner);
+        let browser = Arc::clone(&page.browser);
+        browser.block_on(async move {
+            enable_console_capture(&page, Duration::from_secs(5)).await?;
+            let counts = page
+                .console_records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .severity_counts(include_previous_navigations);
+            Ok(counts)
         })
     }
 
@@ -52969,6 +53094,138 @@ mod native_console_record_tests {
         let current = store.read(false, false);
         assert_eq!(current.records.len(), 1);
         assert_eq!(current.records[0].text, "epoch-1");
+    }
+
+    fn retained_console_sample(index: usize) -> RustwrightConsoleRecord {
+        RustwrightConsoleRecord {
+            message_type: "log".to_owned(),
+            text: format!("tick {index} {} Object", index * 2),
+            args: vec![
+                json!(format!("tick {index}")),
+                json!(index * 2),
+                json!({"a": index}),
+            ],
+            location: Some(RustwrightConsoleLocation {
+                url: "file:///fixture/console.html".to_owned(),
+                line_number: 9,
+                column_number: 0,
+            }),
+            attributed_location: Some(RustwrightConsoleLocation {
+                url: "file:///fixture/console.html".to_owned(),
+                line_number: 9,
+                column_number: 0,
+            }),
+            navigation_epoch: 0,
+        }
+    }
+
+    #[test]
+    fn console_read_shares_retained_records_instead_of_copying_them() {
+        // A read used to deep-clone every retained record (about 8 allocations
+        // per record for a three-argument console line) so an 8 KB answer paid
+        // for a full copy of the ring. The ring now keeps ownership and a read
+        // returns refcount bumps, so the only work left is the result vector.
+        // Restoring the copy-per-record design fails this bound.
+        const SHARED_READ_ALLOCATIONS: u64 = 16;
+        let mut store = ConsoleRecordStore::default();
+        for index in 0..NATIVE_CONSOLE_RECORD_CAPACITY {
+            store.push(retained_console_sample(index), None);
+        }
+        let (first, calls) =
+            crate::allocation_counter::count_calls(|| store.read_shared(false, false));
+        assert_eq!(first.records.len(), NATIVE_CONSOLE_RECORD_CAPACITY);
+        assert!(
+            calls <= SHARED_READ_ALLOCATIONS,
+            "a shared read of {NATIVE_CONSOLE_RECORD_CAPACITY} records cost {calls} allocations; \
+             the records are being copied again"
+        );
+
+        // The read hands back the ring's own allocation, and a second read sees
+        // the same one. A read that moves records out of the ring (instead of
+        // sharing them) fails here: the ring would be shorter on the next read.
+        let second = store.read_shared(false, false);
+        assert_eq!(second.records.len(), NATIVE_CONSOLE_RECORD_CAPACITY);
+        for (first, second) in first.records.iter().zip(second.records.iter()) {
+            assert!(Arc::ptr_eq(first, second));
+        }
+
+        // An evicted or cleared record stays readable while a result holds it,
+        // exactly as the old owned copy did.
+        let cleared = store.read_shared(true, true);
+        assert_eq!(cleared.records.len(), NATIVE_CONSOLE_RECORD_CAPACITY);
+        assert!(store.read_shared(false, false).records.is_empty());
+        assert_eq!(cleared.records[0].text, "tick 0 0 Object");
+    }
+
+    #[test]
+    fn console_shared_read_returns_the_same_records_as_an_owned_read() {
+        // Sharing changes ownership, not bytes: the shared read must produce the
+        // same records, scope, and eviction counts as the owned read for both
+        // the current-epoch and the all-epoch scope.
+        let mut store = ConsoleRecordStore::default();
+        for index in 0..64 {
+            store.push(retained_console_sample(index), None);
+        }
+        store.advance_navigation();
+        for index in 64..80 {
+            store.push(retained_console_sample(index), None);
+        }
+        for include_previous_navigations in [false, true] {
+            let owned = store.read(include_previous_navigations, false);
+            let shared = store.read_shared(include_previous_navigations, false);
+            let shared_owned = shared
+                .records
+                .iter()
+                .map(|record| (**record).clone())
+                .collect::<Vec<_>>();
+            assert_eq!(owned.records, shared_owned);
+            assert_eq!(owned.navigation_epoch, shared.navigation_epoch);
+            assert_eq!(owned.evicted, shared.evicted);
+        }
+    }
+
+    #[test]
+    fn console_severity_counts_read_the_ring_without_copying_records() {
+        const COUNT_ALLOCATIONS: u64 = 2;
+        let mut store = ConsoleRecordStore::default();
+        for index in 0..NATIVE_CONSOLE_RECORD_CAPACITY {
+            let mut record = retained_console_sample(index);
+            record.message_type = match index % 100 {
+                0 => "error".to_owned(),
+                1 => "warning".to_owned(),
+                2 => "assert".to_owned(),
+                3 => "warn".to_owned(),
+                _ => "log".to_owned(),
+            };
+            store.push(record, None);
+        }
+        let (counts, calls) =
+            crate::allocation_counter::count_calls(|| store.severity_counts(false));
+        assert_eq!(
+            counts,
+            RustwrightConsoleSeverityCounts {
+                errors: 22,
+                warnings: 22,
+            }
+        );
+        assert!(
+            calls <= COUNT_ALLOCATIONS,
+            "counting {NATIVE_CONSOLE_RECORD_CAPACITY} records cost {calls} allocations; \
+             the caller is copying the ring to count it"
+        );
+
+        // The count stays the same arithmetic the owned read reports, so the
+        // cheap path cannot drift from the scope semantics.
+        let owned = store.read(false, false);
+        let mut expected = RustwrightConsoleSeverityCounts::default();
+        for record in &owned.records {
+            match record.message_type.as_str() {
+                "error" | "assert" => expected.errors += 1,
+                "warning" | "warn" => expected.warnings += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(counts, expected);
     }
 
     #[test]
