@@ -112,11 +112,18 @@
         && (el.hasAttribute('onclick') || el.tabIndex >= 0)) return 'generic';
     return null;
   };
-  const directRenderedText = (el) => Array.from(el.childNodes || [])
-    .filter((child) => child.nodeType === 3)
-    .map((child) => cleanText(child.nodeValue))
-    .filter(Boolean)
-    .join(' ');
+  const directRenderedText = (el) => {
+    const nodes = el.childNodes;
+    let text = '';
+    for (let index = 0; index < nodes.length; index += 1) {
+      const child = nodes[index];
+      if (child.nodeType !== 3) continue;
+      const part = cleanText(child.nodeValue);
+      if (!part) continue;
+      text = text ? `${text} ${part}` : part;
+    }
+    return text;
+  };
   // Reading `el.labels` per labelable element constructs a live LabelsNodeList,
   // and Blink's live-list invalidation bookkeeping is quadratic in the number of
   // such lists (253 µs per button at 5,005 buttons), which made a snapshot of a
