@@ -60705,72 +60705,107 @@ fn _decode_wire_value(
     Ok(values[graph.root().index()].clone_ref(py))
 }
 
-#[derive(Clone)]
-enum WireDefinition {
-    Array(Vec<Value>),
-    Object(serde_json::Map<String, Value>),
+/// One slot per wire definition, plus slot 0 for the tree itself.
+///
+/// The first pass takes every definition body out of the wire tree and moves it
+/// into its slot, so nothing is cloned to keep a definition around. The second
+/// pass decodes the tree; a definition whose body is reached exactly once is
+/// moved into the output, and only a body reached more than once is cloned, for
+/// the extra copies the format requires.
+struct WireValueDecoder {
+    /// Definition bodies, by slot. `None` once the only reference to it took it.
+    bodies: Vec<Option<Value>>,
+    definitions: HashMap<String, u32>,
+    /// How many times each body is decoded, capped at two.
+    uses: Vec<u8>,
+    /// Slots currently on the decode stack; a reference back to one is a cycle.
+    active: Vec<bool>,
+    /// One entry per reference occurrence: the slot containing it and its target.
+    edges: Vec<(u32, u32)>,
+    /// References whose definition is reached later in the tree.
+    forward_edges: Vec<(u32, String)>,
 }
 
-struct WireValueDecoder {
-    definitions: HashMap<String, WireDefinition>,
-    active: HashSet<String>,
-}
+const ROOT_SLOT: u32 = 0;
 
 impl WireValueDecoder {
-    fn new(wire: &Value) -> RwResult<Self> {
+    fn new(wire: &mut Value) -> RwResult<Self> {
         let mut decoder = Self {
+            bodies: vec![None],
             definitions: HashMap::new(),
-            active: HashSet::new(),
+            uses: Vec::new(),
+            active: Vec::new(),
+            edges: Vec::new(),
+            forward_edges: Vec::new(),
         };
-        decoder.collect_definitions(wire)?;
+        decoder.take_definitions(wire, ROOT_SLOT)?;
+        decoder.resolve_forward_edges();
+        decoder.measure_uses();
+        decoder.active = vec![false; decoder.bodies.len()];
         Ok(decoder)
     }
 
-    fn collect_definitions(&mut self, value: &Value) -> RwResult<()> {
+    /// Move every definition body out of the wire tree into its slot, counting
+    /// each reference occurrence. Structural errors are reported here, in tree
+    /// order, exactly where the clone-based collector reported them.
+    fn take_definitions(&mut self, value: &mut Value, owner: u32) -> RwResult<()> {
         match value {
             Value::Array(values) => {
                 for value in values {
-                    self.collect_definitions(value)?;
+                    self.take_definitions(value, owner)?;
                 }
             }
             Value::Object(object) => {
-                if object.contains_key(WIRE_REF_TAG) || is_wire_leaf(object) {
+                // A leaf tag wins over a structural tag when definitions are
+                // collected, but decoding still resolves the structural tag, so
+                // the reference is counted even when no body is taken here.
+                if let Some(id) = object.get(WIRE_REF_TAG) {
+                    if let Ok(key) = wire_reference_key(id) {
+                        self.record_reference(owner, key);
+                    }
+                    return Ok(());
+                }
+                if is_wire_leaf(object) {
+                    if let Some(id) = object
+                        .get(WIRE_ARRAY_TAG)
+                        .or_else(|| object.get(WIRE_OBJECT_TAG))
+                    {
+                        if let Ok(key) = wire_reference_key(id) {
+                            self.record_reference(owner, key);
+                        }
+                    }
                     return Ok(());
                 }
                 if let Some(id) = object.get(WIRE_ARRAY_TAG) {
                     let key = wire_reference_key(id)?;
-                    let items = object
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .ok_or_else(|| {
-                            RwError::InvalidInput(
-                                "wire array wrapper must contain an items array".to_string(),
-                            )
-                        })?;
-                    self.insert_definition(key, WireDefinition::Array(items.clone()))?;
-                    for item in items {
-                        self.collect_definitions(item)?;
-                    }
+                    let Some(Value::Array(items)) = object.remove("items") else {
+                        return Err(RwError::InvalidInput(
+                            "wire array wrapper must contain an items array".to_string(),
+                        ));
+                    };
+                    let slot = self.reserve_definition(key)?;
+                    self.edges.push((owner, slot));
+                    let mut body = Value::Array(items);
+                    self.take_definitions(&mut body, slot)?;
+                    self.bodies[slot as usize] = Some(body);
                     return Ok(());
                 }
                 if let Some(id) = object.get(WIRE_OBJECT_TAG) {
                     let key = wire_reference_key(id)?;
-                    let entries = object
-                        .get("entries")
-                        .and_then(Value::as_object)
-                        .ok_or_else(|| {
-                            RwError::InvalidInput(
-                                "wire object wrapper must contain an entries object".to_string(),
-                            )
-                        })?;
-                    self.insert_definition(key, WireDefinition::Object(entries.clone()))?;
-                    for entry in entries.values() {
-                        self.collect_definitions(entry)?;
-                    }
+                    let Some(Value::Object(entries)) = object.remove("entries") else {
+                        return Err(RwError::InvalidInput(
+                            "wire object wrapper must contain an entries object".to_string(),
+                        ));
+                    };
+                    let slot = self.reserve_definition(key)?;
+                    self.edges.push((owner, slot));
+                    let mut body = Value::Object(entries);
+                    self.take_definitions(&mut body, slot)?;
+                    self.bodies[slot as usize] = Some(body);
                     return Ok(());
                 }
-                for value in object.values() {
-                    self.collect_definitions(value)?;
+                for value in object.values_mut() {
+                    self.take_definitions(value, owner)?;
                 }
             }
             _ => {}
@@ -60778,13 +60813,73 @@ impl WireValueDecoder {
         Ok(())
     }
 
-    fn insert_definition(&mut self, key: String, definition: WireDefinition) -> RwResult<()> {
-        if self.definitions.insert(key.clone(), definition).is_some() {
+    fn reserve_definition(&mut self, key: String) -> RwResult<u32> {
+        if self.definitions.contains_key(&key) {
             return Err(RwError::InvalidInput(format!(
                 "wire reference id is defined more than once: {key}"
             )));
         }
-        Ok(())
+        let slot = self.bodies.len() as u32;
+        self.bodies.push(None);
+        self.definitions.insert(key, slot);
+        Ok(slot)
+    }
+
+    fn record_reference(&mut self, owner: u32, key: String) {
+        match self.definitions.get(&key) {
+            Some(&target) => self.edges.push((owner, target)),
+            None => self.forward_edges.push((owner, key)),
+        }
+    }
+
+    fn resolve_forward_edges(&mut self) {
+        for (owner, key) in std::mem::take(&mut self.forward_edges) {
+            if let Some(&target) = self.definitions.get(&key) {
+                self.edges.push((owner, target));
+            }
+        }
+    }
+
+    /// Count how many times each body will be decoded, saturating at two. A
+    /// body reached once can be moved; a body reached twice must be cloned for
+    /// its extra references, because a cycle marker depends on which definitions
+    /// are on the decode stack. Cycles saturate instead of looping.
+    fn measure_uses(&mut self) {
+        let slots = self.bodies.len();
+        let mut uses = vec![0u8; slots];
+        uses[ROOT_SLOT as usize] = 1;
+        let mut offsets = vec![0u32; slots + 1];
+        for &(owner, _) in &self.edges {
+            offsets[owner as usize + 1] += 1;
+        }
+        for slot in 1..=slots {
+            offsets[slot] += offsets[slot - 1];
+        }
+        let mut targets = vec![0u32; self.edges.len()];
+        let mut cursor = offsets.clone();
+        for &(owner, target) in &self.edges {
+            let position = cursor[owner as usize] as usize;
+            targets[position] = target;
+            cursor[owner as usize] += 1;
+        }
+        let mut queue = vec![ROOT_SLOT];
+        while let Some(owner) = queue.pop() {
+            let used = uses[owner as usize];
+            let start = offsets[owner as usize] as usize;
+            let end = offsets[owner as usize + 1] as usize;
+            for &target in &targets[start..end] {
+                let current = uses[target as usize];
+                if current == 2 {
+                    continue;
+                }
+                let next = (current as u32 + used as u32).min(2) as u8;
+                if next != current {
+                    uses[target as usize] = next;
+                    queue.push(target);
+                }
+            }
+        }
+        self.uses = uses;
     }
 
     fn decode(&mut self, value: Value) -> RwResult<Value> {
@@ -60818,18 +60913,24 @@ impl WireValueDecoder {
     }
 
     fn resolve(&mut self, key: &str) -> RwResult<Value> {
-        if self.active.contains(key) {
+        let slot = *self.definitions.get(key).ok_or_else(|| {
+            RwError::InvalidInput(format!("wire reference points to unknown id: {key}"))
+        })? as usize;
+        if std::mem::replace(&mut self.active[slot], true) {
             return Ok(json!({"__rustwright_cdp_cycle__": true}));
         }
-        let definition = self.definitions.get(key).cloned().ok_or_else(|| {
-            RwError::InvalidInput(format!("wire reference points to unknown id: {key}"))
-        })?;
-        self.active.insert(key.to_string());
-        let result = match definition {
-            WireDefinition::Array(items) => self.decode(Value::Array(items)),
-            WireDefinition::Object(entries) => self.decode(Value::Object(entries)),
+        let body = if self.uses[slot] == 1 {
+            self.bodies[slot].take()
+        } else {
+            self.bodies[slot].clone()
         };
-        self.active.remove(key);
+        let Some(body) = body else {
+            return Err(RwError::InvalidInput(format!(
+                "wire reference id was decoded after its body was taken: {key}"
+            )));
+        };
+        let result = self.decode(body);
+        self.active[slot] = false;
         result
     }
 }
@@ -60854,8 +60955,12 @@ fn is_wire_leaf(object: &serde_json::Map<String, Value>) -> bool {
 /// represent object identity, a reference to an active ancestor (a true cycle)
 /// is replaced with `{"__rustwright_cdp_cycle__": true}`. Leaf scalar tags are
 /// preserved verbatim for language bindings to map to native values.
-pub fn decode_wire_value_tree(wire: Value) -> Result<Value, RwError> {
-    let mut decoder = WireValueDecoder::new(&wire)?;
+///
+/// Each definition body is taken out of the wire tree instead of cloned: a body
+/// reached once moves straight into the answer, and only a body reached more
+/// than once is cloned for its extra references.
+pub fn decode_wire_value_tree(mut wire: Value) -> Result<Value, RwError> {
+    let mut decoder = WireValueDecoder::new(&mut wire)?;
     decoder.decode(wire)
 }
 
@@ -60867,6 +60972,66 @@ pub fn decode_wire_json(json: &str) -> Result<Value, RwError> {
 /// Decode the core evaluate wire format into a JSON string.
 pub fn decode_wire_value(json: &str) -> Result<String, RwError> {
     serde_json::to_string(&decode_wire_json(json)?).map_err(RwError::from)
+}
+
+/// Test-only allocation counter. The wire decoder's work-removal gate asserts a
+/// bound on the heap allocations a decode costs, so restoring a clone per
+/// definition body fails it. The counter is per thread, so tests that run in
+/// parallel do not share it.
+#[cfg(test)]
+mod allocation_counter {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static CALLS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) struct Counter;
+
+    unsafe impl GlobalAlloc for Counter {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count();
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count();
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count();
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    fn count() {
+        let _ = ARMED.try_with(|armed| {
+            if armed.get() {
+                CALLS.with(|calls| calls.set(calls.get() + 1));
+            }
+        });
+    }
+
+    #[global_allocator]
+    static GLOBAL: Counter = Counter;
+
+    /// Allocations the closure makes on this thread.
+    pub(crate) fn count_calls<T>(work: impl FnOnce() -> T) -> (T, u64) {
+        CALLS.with(|calls| calls.set(0));
+        ARMED.with(|armed| armed.set(true));
+        let value = work();
+        ARMED.with(|armed| armed.set(false));
+        (value, CALLS.with(Cell::get))
+    }
 }
 
 #[cfg(test)]
@@ -61174,6 +61339,526 @@ mod wire_decode_tests {
                 parse_wire_graph(input),
                 Err(RwError::InvalidInput(_))
             ));
+        }
+    }
+
+    struct WireDecodeFixture {
+        name: &'static str,
+        wire: &'static str,
+        decoded: &'static str,
+    }
+
+    /// Real wire payloads captured from the binary at `065b37b` over a stdio
+    /// browser session: the heavy-page snapshot (an 8,005-string refs array and
+    /// a 5,000-string units array), shared and cyclic definitions, repeated
+    /// references, forward references, leaves, and a 60-deep chain. `.decoded.json`
+    /// holds the exact bytes that binary decoded the wire to.
+    const WIRE_DECODE_FIXTURES: &[WireDecodeFixture] = &[
+        WireDecodeFixture {
+            name: "heavy_snapshot",
+            wire: include_str!("../tests/fixtures/wire_decoder/heavy_snapshot.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/heavy_snapshot.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "mutual",
+            wire: include_str!("../tests/fixtures/wire_decoder/mutual.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/mutual.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "shared_nested",
+            wire: include_str!("../tests/fixtures/wire_decoder/shared_nested.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/shared_nested.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "shared_heavy",
+            wire: include_str!("../tests/fixtures/wire_decoder/shared_heavy.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/shared_heavy.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "repeat_ref",
+            wire: include_str!("../tests/fixtures/wire_decoder/repeat_ref.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/repeat_ref.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "diamond",
+            wire: include_str!("../tests/fixtures/wire_decoder/diamond.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/diamond.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "cycle",
+            wire: include_str!("../tests/fixtures/wire_decoder/cycle.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/cycle.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "array",
+            wire: include_str!("../tests/fixtures/wire_decoder/array.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/array.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "obj",
+            wire: include_str!("../tests/fixtures/wire_decoder/obj.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/obj.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "leaves",
+            wire: include_str!("../tests/fixtures/wire_decoder/leaves.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/leaves.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "numbers",
+            wire: include_str!("../tests/fixtures/wire_decoder/numbers.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/numbers.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "strings",
+            wire: include_str!("../tests/fixtures/wire_decoder/strings.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/strings.decoded.json"),
+        },
+        WireDecodeFixture {
+            name: "deep",
+            wire: include_str!("../tests/fixtures/wire_decoder/deep.wire.json"),
+            decoded: include_str!("../tests/fixtures/wire_decoder/deep.decoded.json"),
+        },
+    ];
+
+    /// Byte gate: decoding these payloads must reproduce, byte for byte, the
+    /// answers the clone-based decoder delivered.
+    #[test]
+    fn decoded_wire_fixtures_match_the_pristine_capture() {
+        for case in WIRE_DECODE_FIXTURES {
+            let wire: Value = serde_json::from_str(case.wire)
+                .unwrap_or_else(|error| panic!("{}: {error}", case.name));
+            let decoded = decode_wire_value_tree(wire)
+                .unwrap_or_else(|error| panic!("{}: {error}", case.name));
+            assert_eq!(
+                serde_json::to_vec(&decoded).unwrap(),
+                case.decoded.as_bytes(),
+                "{}: decoded bytes differ from the pristine capture",
+                case.name
+            );
+        }
+    }
+
+    /// The fixtures are the evidence, so the evidence itself has to stay wide:
+    /// shared references, a true cycle, a forward reference, and a payload large
+    /// enough to carry the heavy page's ref tables.
+    #[test]
+    fn the_wire_decoder_fixtures_cover_shared_and_cyclic_references() {
+        let mut references = 0;
+        for case in WIRE_DECODE_FIXTURES {
+            references += case.wire.matches(WIRE_REF_TAG).count();
+        }
+        let cyclic = WIRE_DECODE_FIXTURES
+            .iter()
+            .filter(|case| case.decoded.contains("__rustwright_cdp_cycle__"))
+            .count();
+        let largest = WIRE_DECODE_FIXTURES
+            .iter()
+            .map(|case| case.wire.len())
+            .max()
+            .unwrap_or_default();
+        assert!(
+            references >= 800,
+            "the fixtures lost their shared-reference coverage: {references} references"
+        );
+        assert!(
+            cyclic >= 2,
+            "the fixtures lost their cycle coverage: {cyclic} cyclic payloads"
+        );
+        assert!(
+            largest > 100_000,
+            "the fixtures lost their heavy payload: largest wire is {largest} bytes"
+        );
+    }
+
+    /// Work-removal gate: the clone-based decoder cloned every definition body
+    /// twice, which was 36,824 of a heavy snapshot's 57,184 allocations. The
+    /// decoder now moves each body into the answer, so a bound on allocations
+    /// is what fails when a clone comes back - a byte gate cannot see it.
+    #[test]
+    fn the_wire_tree_is_decoded_without_copying_each_definition() {
+        const DECODE_ALLOCATIONS: u64 = 512;
+
+        let case = WIRE_DECODE_FIXTURES
+            .iter()
+            .find(|case| case.name == "heavy_snapshot")
+            .expect("heavy snapshot fixture");
+        let wire: Value = serde_json::from_str(case.wire).unwrap();
+        let (decoded, calls) =
+            crate::allocation_counter::count_calls(|| decode_wire_value_tree(wire));
+        let decoded = decoded.expect("the heavy fixture decodes");
+        assert_eq!(
+            serde_json::to_vec(&decoded).unwrap().len(),
+            case.decoded.len(),
+            "the measured answer changed size"
+        );
+        assert!(
+            calls <= DECODE_ALLOCATIONS,
+            "decoding the heavy wire cost {calls} allocations; a definition body is \
+             being copied again instead of moved into the answer"
+        );
+    }
+
+    /// A definition reached from two contexts answers differently in each,
+    /// because the cycle marker depends on which definitions are on the decode
+    /// stack. Reusing one decoded copy for both would drop the second marker.
+    #[test]
+    fn a_shared_definition_decodes_per_reference_context() {
+        let decoded = decode_wire_json(
+            r#"{
+                "__rustwright_cdp_array__": 1,
+                "items": [
+                    {"__rustwright_cdp_object__": 2, "entries": {
+                        "name": "a", "b": {"__rustwright_cdp_ref__": 3}
+                    }},
+                    {"__rustwright_cdp_object__": 3, "entries": {
+                        "name": "b", "a": {"__rustwright_cdp_ref__": 2}
+                    }},
+                    {"__rustwright_cdp_ref__": 2}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            decoded,
+            json!([
+                {"name": "a", "b": {"name": "b", "a": {"__rustwright_cdp_cycle__": true}}},
+                {"name": "b", "a": {"name": "a", "b": {"__rustwright_cdp_cycle__": true}}},
+                {"name": "a", "b": {"name": "b", "a": {"__rustwright_cdp_cycle__": true}}},
+            ])
+        );
+    }
+
+    #[test]
+    fn resolves_a_forward_reference_in_the_value_decoder() {
+        let decoded = decode_wire_json(
+            r#"{
+                "__rustwright_cdp_array__": 1,
+                "items": [
+                    {"__rustwright_cdp_ref__": 2},
+                    {"__rustwright_cdp_object__": 2, "entries": {
+                        "self": {"__rustwright_cdp_ref__": 2}
+                    }}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            decoded,
+            json!([
+                {"self": {"__rustwright_cdp_cycle__": true}},
+                {"self": {"__rustwright_cdp_cycle__": true}},
+            ])
+        );
+    }
+
+    struct WireLcg {
+        state: u64,
+        next_key: u32,
+    }
+
+    impl WireLcg {
+        fn new(seed: u64) -> Self {
+            Self {
+                state: seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(7),
+                next_key: 0,
+            }
+        }
+
+        fn next(&mut self) -> u64 {
+            self.state = self
+                .state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.state >> 33
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+
+        /// Mostly unique keys, so a shape is usually decodable; sometimes a
+        /// pooled key, which is how duplicate definitions enter the sweep.
+        fn definition_key(&mut self) -> String {
+            if self.below(4) == 0 {
+                SWEEP_KEYS[self.below(SWEEP_KEYS.len() as u64) as usize].to_string()
+            } else {
+                self.next_key += 1;
+                format!("\"u{}\"", self.next_key)
+            }
+        }
+
+        /// The root definition's key comes up often, so a reference inside the
+        /// tree is usually a true cycle.
+        fn reference_key(&mut self) -> String {
+            if self.below(5) < 2 {
+                ROOT_KEY.to_string()
+            } else {
+                SWEEP_KEYS[self.below(SWEEP_KEYS.len() as u64) as usize].to_string()
+            }
+        }
+    }
+
+    const ROOT_KEY: &str = "1";
+    const SWEEP_KEYS: [&str; 4] = ["2", "3", "\"k\"", "4"];
+    const SWEEP_FIELDS: [&str; 3] = ["a", "b", "c"];
+
+    /// Build a wire value from a mostly unique key space with a pooled subset,
+    /// so duplicate definitions, repeated references, forward references, and
+    /// true cycles all occur naturally instead of being hand-picked.
+    fn sweep_wire(random: &mut WireLcg, depth: u32) -> Value {
+        let roll = if depth == 0 {
+            random.below(20)
+        } else {
+            random.below(100)
+        };
+        match roll {
+            0..=5 => json!(random.below(1000)),
+            6..=11 => json!(format!("s{}", random.below(10))),
+            12..=16 => match random.below(4) {
+                0 => Value::Null,
+                1 => Value::Bool(true),
+                2 => Value::Bool(false),
+                _ => json!({"__rustwright_cdp_date__": "2026-07-21T12:34:56.789Z"}),
+            },
+            17..=19 => json!({"__rustwright_cdp_undefined__": true}),
+            20..=29 => {
+                let mut object = serde_json::Map::new();
+                for field in SWEEP_FIELDS.iter().take(random.below(3) as usize) {
+                    object.insert((*field).to_string(), sweep_wire(random, depth - 1));
+                }
+                Value::Object(object)
+            }
+            30..=37 => Value::Array(
+                (0..random.below(4))
+                    .map(|_| sweep_wire(random, depth - 1))
+                    .collect(),
+            ),
+            38..=52 => json!({
+                "__rustwright_cdp_array__": random.definition_key(),
+                "items": (0..random.below(4))
+                    .map(|_| sweep_wire(random, depth - 1))
+                    .collect::<Vec<_>>(),
+            }),
+            53..=67 => {
+                let mut entries = serde_json::Map::new();
+                for field in SWEEP_FIELDS.iter().take(random.below(3) as usize) {
+                    entries.insert((*field).to_string(), sweep_wire(random, depth - 1));
+                }
+                json!({
+                    "__rustwright_cdp_object__": random.definition_key(),
+                    "entries": Value::Object(entries),
+                })
+            }
+            68..=87 => json!({"__rustwright_cdp_ref__": random.reference_key()}),
+            88..=93 => match random.below(4) {
+                0 => json!({"__rustwright_cdp_array__": 1}),
+                1 => json!({"__rustwright_cdp_array__": 1, "items": "not an array"}),
+                2 => json!({"__rustwright_cdp_object__": 1, "entries": []}),
+                _ => json!({"__rustwright_cdp_object__": true, "entries": {}}),
+            },
+            94..=96 => json!({
+                "__rustwright_cdp_ref__": random.reference_key(),
+                "__rustwright_cdp_array__": 9,
+                "items": [],
+            }),
+            _ => json!({
+                "__rustwright_cdp_date__": "x",
+                "__rustwright_cdp_object__": random.definition_key(),
+                "entries": {"a": 1},
+            }),
+        }
+    }
+
+    /// Equality sweep against the removed implementation, kept test-only as the
+    /// reference: duplicate references, shared and cyclic definitions, forward
+    /// references, every malformed-wrapper error, and the cycle markers that
+    /// depend on the decode stack all have to agree, message included.
+    #[test]
+    fn decoding_matches_the_clone_based_decoder_over_duplicate_reference_shapes() {
+        let mut decoded_cases = 0;
+        let mut rejected_cases = 0;
+        let mut cycle_markers = 0;
+        for seed in 0..6_000u64 {
+            let mut random = WireLcg::new(seed);
+            let wire = json!({
+                "__rustwright_cdp_array__": ROOT_KEY,
+                "items": (0..1 + random.below(3))
+                    .map(|_| sweep_wire(&mut random, 3))
+                    .collect::<Vec<_>>(),
+            });
+            let expected = super::legacy_wire_decoder::LegacyDecoder::decode_tree(wire.clone());
+            let actual = decode_wire_value_tree(wire.clone());
+            match (&expected, &actual) {
+                (Ok(expected), Ok(actual)) => {
+                    decoded_cases += 1;
+                    cycle_markers += actual
+                        .to_string()
+                        .matches("__rustwright_cdp_cycle__")
+                        .count();
+                    assert_eq!(
+                        expected, actual,
+                        "seed {seed} decoded differently for {}",
+                        wire
+                    );
+                }
+                (Err(expected), Err(actual)) => {
+                    rejected_cases += 1;
+                    assert_eq!(
+                        expected.to_string(),
+                        actual.to_string(),
+                        "seed {seed} rejected with a different error for {}",
+                        wire
+                    );
+                }
+                _ => panic!("seed {seed}: legacy {expected:?} but new {actual:?} for {wire}"),
+            }
+        }
+        assert!(
+            decoded_cases >= 2_000 && rejected_cases >= 2_000 && cycle_markers >= 500,
+            "the sweep stopped tracing cycles: {decoded_cases} decoded, \
+             {rejected_cases} rejected, {cycle_markers} cycle markers"
+        );
+    }
+}
+
+/// The decoder the equality sweep compares against: the clone-per-definition
+/// implementation this change replaced, kept test-only as the reference.
+#[cfg(test)]
+mod legacy_wire_decoder {
+    use super::*;
+
+    #[derive(Clone)]
+    enum LegacyDefinition {
+        Array(Vec<Value>),
+        Object(serde_json::Map<String, Value>),
+    }
+
+    pub(super) struct LegacyDecoder {
+        definitions: HashMap<String, LegacyDefinition>,
+        active: HashSet<String>,
+    }
+
+    impl LegacyDecoder {
+        pub(super) fn decode_tree(wire: Value) -> RwResult<Value> {
+            let mut decoder = Self {
+                definitions: HashMap::new(),
+                active: HashSet::new(),
+            };
+            decoder.collect_definitions(&wire)?;
+            decoder.decode(wire)
+        }
+
+        fn collect_definitions(&mut self, value: &Value) -> RwResult<()> {
+            match value {
+                Value::Array(values) => {
+                    for value in values {
+                        self.collect_definitions(value)?;
+                    }
+                }
+                Value::Object(object) => {
+                    if object.contains_key(WIRE_REF_TAG) || is_wire_leaf(object) {
+                        return Ok(());
+                    }
+                    if let Some(id) = object.get(WIRE_ARRAY_TAG) {
+                        let key = wire_reference_key(id)?;
+                        let items =
+                            object
+                                .get("items")
+                                .and_then(Value::as_array)
+                                .ok_or_else(|| {
+                                    RwError::InvalidInput(
+                                        "wire array wrapper must contain an items array"
+                                            .to_string(),
+                                    )
+                                })?;
+                        self.insert_definition(key, LegacyDefinition::Array(items.clone()))?;
+                        for item in items {
+                            self.collect_definitions(item)?;
+                        }
+                        return Ok(());
+                    }
+                    if let Some(id) = object.get(WIRE_OBJECT_TAG) {
+                        let key = wire_reference_key(id)?;
+                        let entries = object
+                            .get("entries")
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| {
+                                RwError::InvalidInput(
+                                    "wire object wrapper must contain an entries object"
+                                        .to_string(),
+                                )
+                            })?;
+                        self.insert_definition(key, LegacyDefinition::Object(entries.clone()))?;
+                        for entry in entries.values() {
+                            self.collect_definitions(entry)?;
+                        }
+                        return Ok(());
+                    }
+                    for value in object.values() {
+                        self.collect_definitions(value)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn insert_definition(&mut self, key: String, definition: LegacyDefinition) -> RwResult<()> {
+            if self.definitions.insert(key.clone(), definition).is_some() {
+                return Err(RwError::InvalidInput(format!(
+                    "wire reference id is defined more than once: {key}"
+                )));
+            }
+            Ok(())
+        }
+
+        fn decode(&mut self, value: Value) -> RwResult<Value> {
+            match value {
+                Value::Array(values) => values
+                    .into_iter()
+                    .map(|value| self.decode(value))
+                    .collect::<RwResult<Vec<_>>>()
+                    .map(Value::Array),
+                Value::Object(object) => {
+                    if let Some(id) = object.get(WIRE_REF_TAG) {
+                        return self.resolve(&wire_reference_key(id)?);
+                    }
+                    if let Some(id) = object.get(WIRE_ARRAY_TAG) {
+                        return self.resolve(&wire_reference_key(id)?);
+                    }
+                    if let Some(id) = object.get(WIRE_OBJECT_TAG) {
+                        return self.resolve(&wire_reference_key(id)?);
+                    }
+                    if is_wire_leaf(&object) {
+                        return Ok(Value::Object(object));
+                    }
+                    object
+                        .into_iter()
+                        .map(|(key, value)| self.decode(value).map(|value| (key, value)))
+                        .collect::<RwResult<serde_json::Map<_, _>>>()
+                        .map(Value::Object)
+                }
+                value => Ok(value),
+            }
+        }
+
+        fn resolve(&mut self, key: &str) -> RwResult<Value> {
+            if self.active.contains(key) {
+                return Ok(json!({"__rustwright_cdp_cycle__": true}));
+            }
+            let definition = self.definitions.get(key).cloned().ok_or_else(|| {
+                RwError::InvalidInput(format!("wire reference points to unknown id: {key}"))
+            })?;
+            self.active.insert(key.to_string());
+            let result = match definition {
+                LegacyDefinition::Array(items) => self.decode(Value::Array(items)),
+                LegacyDefinition::Object(entries) => self.decode(Value::Object(entries)),
+            };
+            self.active.remove(key);
+            result
         }
     }
 }
