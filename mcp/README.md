@@ -129,9 +129,12 @@ Console presentation attributes messages to the first page frame.
 Snapshot traversal executes in the page's main JavaScript world. This preserves
 the existing trust boundary: page scripts can observe or patch the traversal.
 With distillation enabled, construction stops after 50,000 visited elements or
-250 ms in-page and reports incomplete coverage. Refs cover only the constructed
-subset. Semantic and explicit click markers are detected, followed by the
-nearest `cursor:pointer` boundary; targets discoverable only through
+200,000 visited nodes (elements and text nodes together) and reports incomplete
+coverage. Both bounds are counts of work, never elapsed time, so the same page
+truncates at the same node at the same cost on any machine; a reported ref
+names the same element on a busy box as on an idle one. Refs cover only the
+constructed subset. Semantic and explicit click markers are detected, followed
+by the nearest `cursor:pointer` boundary; targets discoverable only through
 `addEventListener` remain a known miss. Render distillation never shortens hrefs.
 
 ## Development

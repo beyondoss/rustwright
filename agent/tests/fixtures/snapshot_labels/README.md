@@ -9,6 +9,8 @@ Assertion inputs for `agent/tests/snapshot_labels.rs`. The test never rewrites t
 | `small.html` | CAPY-19 fixture, 3,102 elements; the shipped walk completes on it. | |
 | `forms.html` | CAPY-19 fixture, 250 controls / 250 labels, including 30 `for=` labels pointing at one button. | |
 | `heavy.html` | CAPY-19 fixture, 21,916 elements (18,911 visible), 5,005 buttons, no `<label>` elements. | |
+| `huge.html` | Authored for the load-independence gate: 60,003 elements built at load, past the 50,000-element construction valve, so every run's cut point is observable. Fixed content, no timers. | |
+| `text-huge.html` | Authored for the load-independence gate: 20,002 elements carrying 200,000 text nodes, so the visited-node valve cuts before the element valve. Fixed content, no timers. | |
 | `synthetic-labels.html` | Authored for this gate: `for=` before and after its control, implicit wrapping, several labels per control in mixed order, nested labels, a dangling `for=`, `for=` to a non-labelable element, `for=""`, a label wrapping two controls, a label whose first labelable descendant is behind a `div`, duplicate ids, a label inside a `<template>`, and a control inside an open shadow root. | |
 
 The four CAPY-19 pages are reproduced unchanged so the equivalence claim is measured on the same

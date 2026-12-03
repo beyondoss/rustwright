@@ -7,20 +7,31 @@ const path = require('node:path');
 const sourceRoot = path.resolve(__dirname, '..', '..', '..', 'agent', 'src');
 const snapshotSource = fs.readFileSync(path.join(sourceRoot, 'snapshot.js'), 'utf8');
 const fixtureLimitsKey = Symbol.for('rustwright.mcp.snapshotFixtureLimits');
-const fixtureSnapshotSource = snapshotSource
-  .replace('const MAX_ELEMENTS = 50000;',
-    `const MAX_ELEMENTS = globalThis[Symbol.for('rustwright.mcp.snapshotFixtureLimits')].elements;`)
-  .replace('const MAX_CONSTRUCTION_MS = 250;',
-    `const MAX_CONSTRUCTION_MS = globalThis[Symbol.for('rustwright.mcp.snapshotFixtureLimits')].timeMs;`)
-  .replace('const now = () => performance.now();',
-    `const now = globalThis[Symbol.for('rustwright.mcp.snapshotFixtureLimits')].now;`);
-assert.notEqual(fixtureSnapshotSource, snapshotSource);
+// Every cap this fixture drives has to be re-pointed at the injected limits, and
+// a silent miss would leave the production cap in place: the limits tests would
+// assert against a walk they never influenced and pass regardless of the code
+// under them. Fail loudly instead, and pin the production numbers so moving one
+// has to be acknowledged here.
+let fixtureSnapshotSource = snapshotSource;
+for (const [needle, replacement] of [
+  ['const MAX_ELEMENTS = 50000;',
+    `const MAX_ELEMENTS = globalThis[Symbol.for('rustwright.mcp.snapshotFixtureLimits')].elements;`],
+  ['const MAX_NODES = 200000;',
+    `const MAX_NODES = globalThis[Symbol.for('rustwright.mcp.snapshotFixtureLimits')].nodes;`],
+]) {
+  assert.equal(
+    fixtureSnapshotSource.split(needle).length, 2,
+    `fixture anchor missing or duplicated, so injected limits would not apply: ${needle}`,
+  );
+  fixtureSnapshotSource = fixtureSnapshotSource.replace(needle, replacement);
+}
 const snapshot = eval(`(${fixtureSnapshotSource})`);
 const productionSnapshot = eval(`(${snapshotSource})`);
-const legacy = eval(`(${fs.readFileSync(path.join(sourceRoot, 'snapshot_legacy.js'), 'utf8')})`);
+const legacySource = fs.readFileSync(path.join(sourceRoot, 'snapshot_legacy.js'), 'utf8');
+const legacy = eval(`(${legacySource})`);
 const trackingKey = Symbol.for('rustwright.mcp.sensitiveSnapshot');
 const nativePerformance = global.performance;
-const defaultFixtureLimits = { elements: 50000, timeMs: 250, now: () => 0 };
+const defaultFixtureLimits = { elements: 50000, nodes: 200000 };
 
 class TextNode {
   constructor(value) {
@@ -190,7 +201,6 @@ function runDocument(renderer, fixtureDocument, extra = {}) {
   global[fixtureLimitsKey] = testLimits;
   global.document = fixtureDocument;
   global.getComputedStyle = (node) => node._style;
-  global.performance = { now: () => 0 };
   return renderer(options(rendererOptions));
 }
 
@@ -198,7 +208,6 @@ function runProduction(renderer, body, extra = {}) {
   delete global[trackingKey];
   global.document = new Document(body);
   global.getComputedStyle = (node) => node._style;
-  global.performance = nativePerformance;
   return renderer({
     startRef: 1, target: null, maxDepth: null, boxes: false, mask: 'MASKED', ...extra,
   });
@@ -328,7 +337,7 @@ function runProduction(renderer, body, extra = {}) {
 {
   const first = el('button', { 'aria-label': 'First' });
   const exact = run(snapshot, el('body', {}, [first]), {
-    testLimits: { elements: 2, timeMs: 250, now: () => 0 },
+    testLimits: { elements: 2, nodes: 200000 },
   });
   assert.equal(exact.rendererIncomplete, null);
   assert.equal(exact.nextRef, 2);
@@ -336,21 +345,36 @@ function runProduction(renderer, body, extra = {}) {
   const overflowFirst = el('button', { 'aria-label': 'First' });
   const second = el('button', { 'aria-label': 'Second' });
   const overflow = run(snapshot, el('body', {}, [overflowFirst, second]), {
-    testLimits: { elements: 2, timeMs: 250, now: () => 0 },
+    testLimits: { elements: 2, nodes: 200000 },
   });
   assert.match(overflow.rendererIncomplete, /after 2 elements \(element limit\)/);
   assert.equal(overflow.nextRef, 2);
   assert.equal(second.getAttribute('data-rustwright-ref'), null);
 }
 
-// The wall-time valve is deterministic under the fixture clock.
+// The walk must not read a clock at all. A behavioural test can only sample the
+// machine load it happens to run under, so the source is pinned instead: any
+// deadline reintroduced into either walk would make the delivered answer depend
+// on how busy the box is, which is what this fixture exists to prevent.
 {
-  let tick = 0;
-  const result = run(snapshot, el('body', {}, [el('button', { 'aria-label': 'Late' })]), {
-    testLimits: { elements: 50000, timeMs: 2, now: () => tick++ },
+  const clock = /performance\.now|Date\.now|new Date\s*\(/g;
+  assert.deepEqual(snapshotSource.match(clock) || [], [], 'the snapshot walk reads a clock');
+  assert.deepEqual(legacySource.match(clock) || [], [], 'the legacy walk reads a clock');
+}
+
+// The node valve counts visited nodes, so it cuts at the same node on every
+// run: no clock is read, and nothing about how slow the machine is can move the
+// cut. The cut is reported through the same marker shape the element valve uses.
+{
+  const first = el('button', { 'aria-label': 'First' });
+  const second = el('button', { 'aria-label': 'Second' });
+  const result = run(snapshot, el('body', {}, [first, second]), {
+    testLimits: { elements: 50000, nodes: 2 },
   });
-  assert.match(result.rendererIncomplete, /after 1 elements \(wall time\)/);
-  assert.equal(result.nextRef, 1);
+  assert.notEqual(result.rendererIncomplete, null, 'the node valve did not fire');
+  assert.match(result.rendererIncomplete, /after 2 elements \(node budget\)/);
+  assert.equal(result.nextRef, 2);
+  assert.equal(second.getAttribute('data-rustwright-ref'), null);
 }
 
 // Find searches the constructed subset, caps paths, carries current refs, and
@@ -390,7 +414,7 @@ function runProduction(renderer, body, extra = {}) {
     el('button', { 'aria-label': `Subset ${index}` }));
   const subset = run(snapshot, el('body', {}, subsetButtons), {
     find: { kind: 'text', value: 'subset' },
-    testLimits: { elements: 5, timeMs: 250, now: () => 0 },
+    testLimits: { elements: 5, nodes: 200000 },
   });
   assert.equal(subset.find.incomplete, true);
   assert.equal(subset.find.coveredElements, 5);
@@ -592,8 +616,8 @@ function runProduction(renderer, body, extra = {}) {
   assert.equal(result.units.length, 1);
 }
 
-// The production-default branch uses performance.now and completes a small DOM
-// without either the 50,000-element or 250ms construction valve firing.
+// The production-default branch completes a small DOM without either the
+// 50,000-element or the 200,000-node construction valve firing.
 {
   const result = runProduction(productionSnapshot,
     el('body', {}, [el('button', { 'aria-label': 'Production defaults' })]));
@@ -621,9 +645,10 @@ function runProduction(renderer, body, extra = {}) {
 // Production element-limit truth at 49,999 / 50,000 / 50,001 elements. The
 // The exact-cap DOM also satisfies the spec's 50,000-element snapshot/find
 // fixture: construction must be complete and find must cover the full set. The
-// historical wall-clock check is opt-in because shared CI load is not semantic.
+// elapsed-time report below prints only when asked for and never asserts:
+// latency is measured, the delivered bytes are the contract.
 {
-  const limits = { elements: 50000, timeMs: 250, now: () => 0 };
+  const limits = { elements: 50000, nodes: 200000 };
   const allChildren = Array.from({ length: 50000 }, () => new FlatElement('button', 'Full set'));
   const root = new FlatElement('body');
   const fixtureDocument = new Document(root);

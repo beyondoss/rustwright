@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset=utf-8><title>text-huge</title></head>
+<body><div id=root></div><script>
+// 20,002 elements and 200,000 text nodes: element visits stay under the
+// 50,000-element valve while visited nodes pass the 200,000-node valve, so this
+// page is the one that proves the node bound exists and cuts at a fixed node.
+const root = document.getElementById('root');
+for (let index = 0; index < 20000; index += 1) {
+  const cell = document.createElement('div');
+  for (let part = 0; part < 10; part += 1) {
+    cell.appendChild(document.createTextNode('cell' + index + '-' + part + ' '));
+  }
+  root.appendChild(cell);
+}
+</script></body></html>

@@ -4,7 +4,16 @@
   const MAX_NAME = 120;
   const MAX_LINES = 1200;
   const MAX_ELEMENTS = 50000;
-  const MAX_CONSTRUCTION_MS = 250;
+  // Construction is bounded by the nodes the walk visits, never by a clock.
+  // A wall-clock valve cut the tree wherever the box happened to reach in
+  // 250 ms, so the same page answered differently on a busy machine: the cut
+  // moved and every ref after it named a different element. Both bounds here
+  // are counts, so the same DOM truncates at the same node, at the same cost,
+  // on any machine. Elements are the expensive visit (a style resolve and a
+  // layout box each) and MAX_ELEMENTS already bounds them; this second bound
+  // covers text-node visits, which nothing else caps, at four visits per
+  // budgeted element. The largest fixture (21,916 elements) visits 41,016.
+  const MAX_NODES = 200000;
   const MAX_FIND_MATCHES = 20;
   const {
     startRef,
@@ -15,8 +24,7 @@
     find = null,
   } = options;
   const elementLimit = MAX_ELEMENTS;
-  const timeLimitMs = MAX_CONSTRUCTION_MS;
-  const now = () => performance.now();
+  const nodeLimit = MAX_NODES;
   // Compile fallible page-owned input before touching the previous snapshot's
   // DOM refs. If RegExp is invalid or page-patched to throw, actor and DOM ref
   // state both remain on the last committed snapshot.
@@ -111,10 +119,10 @@
     .join(' ');
   // Reading `el.labels` per labelable element constructs a live LabelsNodeList,
   // and Blink's live-list invalidation bookkeeping is quadratic in the number of
-  // such lists (253 µs per button at 5,005 buttons), which exhausts the
-  // construction budget and returns a silently partial tree. `label.control` is
-  // the same association without the NodeList: labels whose control is this
-  // element, in tree order. This index covers the document tree only, which is
+  // such lists (253 µs per button at 5,005 buttons), which made a snapshot of a
+  // large page take seconds and, under the former wall-clock bound, deliver a
+  // silently partial tree. `label.control` is the same association without the
+  // NodeList: labels whose control is this element, in tree order. This index covers the document tree only, which is
   // every element the walk can reach: it descends `childNodes` from the root
   // and never enters a shadow tree. `el.labels` answers from the label's own
   // tree scope, so a walker extended across shadow boundaries must build this
@@ -173,17 +181,18 @@
     }
     const roots = [];
     const stack = [{ kind: 'element', el: root, parent: null, depth: 0 }];
-    const started = now();
+    let visited = 0;
     let covered = 0;
     let incomplete = false;
     let reason = null;
     while (stack.length) {
-      if (now() - started >= timeLimitMs) {
+      if (visited >= nodeLimit) {
         incomplete = true;
-        reason = 'wall time';
+        reason = 'node budget';
         break;
       }
       const item = stack.pop();
+      visited += 1;
       if (item.kind === 'text') {
         if (!item.masked) {
           const text = cleanText(item.value);

@@ -1744,7 +1744,7 @@ mod tests {
 
     #[test]
     fn find_keeps_construction_incomplete_marker_through_budget_fit() {
-        let marker = "… snapshot construction incomplete after covering 17 elements (wall time).";
+        let marker = "… snapshot construction incomplete after covering 17 elements (node budget).";
         let blocks = (1..=80)
             .map(|n| format!("Match {n}\nPath: root > item\n> item {n}"))
             .collect::<Vec<_>>();
@@ -2578,7 +2578,7 @@ mod tests {
     fn synthetic_snapshots() -> Vec<(&'static str, SnapshotStructure)> {
         let long_head = format!("- generic \"{}\" [ref=e1]", "h".repeat(600));
         let marker =
-            "- … (snapshot construction incomplete after 900 elements (wall time))".to_owned();
+            "- … (snapshot construction incomplete after 900 elements (node budget))".to_owned();
         let mut middle_marker_units = vec![String::from("- generic")];
         middle_marker_units.extend((0..40).map(|index| format!("  - text: row {index}")));
         middle_marker_units.push(marker.clone());
