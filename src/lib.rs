@@ -61699,8 +61699,7 @@ mod wire_decode_tests {
                         .matches("__rustwright_cdp_cycle__")
                         .count();
                     assert_eq!(
-                        expected,
-                        actual,
+                        expected, actual,
                         "seed {seed} decoded differently for {}",
                         wire
                     );
@@ -61714,9 +61713,7 @@ mod wire_decode_tests {
                         wire
                     );
                 }
-                _ => panic!(
-                    "seed {seed}: legacy {expected:?} but new {actual:?} for {wire}"
-                ),
+                _ => panic!("seed {seed}: legacy {expected:?} but new {actual:?} for {wire}"),
             }
         }
         assert!(
@@ -61767,14 +61764,16 @@ mod legacy_wire_decoder {
                     }
                     if let Some(id) = object.get(WIRE_ARRAY_TAG) {
                         let key = wire_reference_key(id)?;
-                        let items = object
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .ok_or_else(|| {
-                                RwError::InvalidInput(
-                                    "wire array wrapper must contain an items array".to_string(),
-                                )
-                            })?;
+                        let items =
+                            object
+                                .get("items")
+                                .and_then(Value::as_array)
+                                .ok_or_else(|| {
+                                    RwError::InvalidInput(
+                                        "wire array wrapper must contain an items array"
+                                            .to_string(),
+                                    )
+                                })?;
                         self.insert_definition(key, LegacyDefinition::Array(items.clone()))?;
                         for item in items {
                             self.collect_definitions(item)?;
@@ -61788,7 +61787,8 @@ mod legacy_wire_decoder {
                             .and_then(Value::as_object)
                             .ok_or_else(|| {
                                 RwError::InvalidInput(
-                                    "wire object wrapper must contain an entries object".to_string(),
+                                    "wire object wrapper must contain an entries object"
+                                        .to_string(),
                                 )
                             })?;
                         self.insert_definition(key, LegacyDefinition::Object(entries.clone()))?;
