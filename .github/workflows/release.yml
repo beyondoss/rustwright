@@ -148,6 +148,19 @@ jobs:
       # Plain musl CLI/MCP builds use cargo-zigbuild alone (no tools/zig-cc).
       # Musl MCP PGO uses musl-gcc: Zig cannot link __llvm_profile_runtime.
 
+      - name: Pin Xcode for the macOS PGO link
+        if: ${{ matrix.pgo && contains(matrix.target, 'apple-darwin') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The instrumented binary links the profiling runtime of whichever Xcode
+          # drives the link, and its version has to match rustc's instrumentation.
+          # The image default moved to Xcode 26, whose runtime no longer matches
+          # (training writes no .profraw at all), so build with the Xcode v0.3.7 used.
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+          xcode-select -p
+          cc --version | head -1
+
       - name: Build ${{ matrix.crate }} (${{ matrix.target }})
         shell: bash
         env:
