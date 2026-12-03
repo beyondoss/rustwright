@@ -1,9 +1,11 @@
 #[cfg(test)]
 use std::env;
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
-    fmt, fs,
+    fmt::{self, Write as _},
+    fs,
     io::{Read as _, Write as _},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -18,11 +20,11 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustwright::{
-    ActionOptions, Browser, CancelToken, CloseOptions, ConnectOptions, ConsoleRecord,
-    ConsoleRecords, Dialog, DialogKind, Error, EventReceiver, FailureMetadata, FileChooser,
-    GotoOptions, LaunchOptions, NavigationDetail, NavigationDetailReceiver, NavigationObservation,
-    NetworkBody, NetworkRecord, NetworkRecords, Page, PageEvent, ScreenshotOptions,
-    TargetLifecycleEvent, TargetLifecycleReceiver, VideoOptions, VideoRecording, chromium,
+    ActionOptions, Browser, CancelToken, CloseOptions, ConnectOptions, ConsoleRecord, Dialog,
+    DialogKind, Error, EventReceiver, FailureMetadata, FileChooser, GotoOptions, LaunchOptions,
+    NavigationDetail, NavigationDetailReceiver, NavigationObservation, NetworkBody, NetworkRecord,
+    NetworkRecords, Page, PageEvent, ScreenshotOptions, SharedConsoleRecords, TargetLifecycleEvent,
+    TargetLifecycleReceiver, VideoOptions, VideoRecording, chromium,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1409,7 +1411,7 @@ trait PageRecordSource {
         &mut self,
         include_previous_navigations: bool,
         clear: bool,
-    ) -> Result<ConsoleRecords, Error>;
+    ) -> Result<SharedConsoleRecords, Error>;
 
     fn network_records(
         &mut self,
@@ -1569,18 +1571,10 @@ fn live_page_observation(page: Option<&Page>, request: &ActorRequest) -> PageObs
         )))
         .ok()
     });
-    let console_counts = page.console_records(false, false).ok().map(|records| {
-        records
-            .records
-            .iter()
-            .fold((0, 0), |(errors, warnings), record| {
-                match record.message_type.as_str() {
-                    "error" | "assert" => (errors + 1, warnings),
-                    "warning" | "warn" => (errors, warnings + 1),
-                    _ => (errors, warnings),
-                }
-            })
-    });
+    let console_counts = page
+        .console_severity_counts(false)
+        .ok()
+        .map(|counts| (counts.errors as usize, counts.warnings as usize));
     (title, console_counts)
 }
 
@@ -4528,7 +4522,8 @@ impl BrowserState {
         let records = if let Some(source) = self.page_record_source.as_mut() {
             source.console_records(all, false)
         } else {
-            self.ensure_live_page(request)?.console_records(all, false)
+            self.ensure_live_page(request)?
+                .console_records_shared(all, false)
         }
         .map_err(|error| {
             self.operation_error(
@@ -6096,14 +6091,18 @@ struct ConsoleRecordsPresentation {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct ConsolePresentationKey {
+struct ConsolePresentationKey<'a> {
     navigation_epoch: u64,
     severity: &'static str,
-    normalized_text: String,
+    normalized_text: Cow<'a, str>,
 }
 
-fn render_console_record(record: &ConsoleRecord, use_attributed_location: bool) -> String {
-    let level = console_level_name(&record.message_type);
+fn write_console_line(text: &mut String, record: &ConsoleRecord, use_attributed_location: bool) {
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(console_level_name(&record.message_type));
+    text.push(' ');
     let selected_location = if use_attributed_location {
         record
             .attributed_location
@@ -6112,90 +6111,94 @@ fn render_console_record(record: &ConsoleRecord, use_attributed_location: bool) 
     } else {
         record.location.as_ref()
     };
-    let location = selected_location.map_or_else(
-        || "(unknown)".to_owned(),
-        |location| {
-            let url = if location.url.is_empty() {
-                "(unknown)"
+    match selected_location {
+        Some(location) => {
+            if location.url.is_empty() {
+                text.push_str("(unknown)");
             } else {
-                &location.url
-            };
-            format!("{url}:{}", location.line_number)
-        },
-    );
-    format!(
-        "{level} {location} {}",
-        record.text.replace(['\r', '\n'], " ")
-    )
+                text.push_str(&location.url);
+            }
+            text.push(':');
+            let _ = write!(text, "{}", location.line_number);
+        }
+        None => text.push_str("(unknown)"),
+    }
+    text.push(' ');
+    for character in record.text.chars() {
+        text.push(if matches!(character, '\r' | '\n') {
+            ' '
+        } else {
+            character
+        });
+    }
 }
 
 fn console_records_presentation(
-    records: &ConsoleRecords,
+    records: &SharedConsoleRecords,
     level: ConsoleLevel,
     deduplicate: bool,
 ) -> ConsoleRecordsPresentation {
     let threshold = console_level_rank(level);
+    let mut text = String::new();
+    let mut state_writes = 0;
     if !deduplicate {
-        let mut lines = records
+        for record in records
             .records
             .iter()
             .filter(|record| console_message_rank(&record.message_type) <= threshold)
-            .map(|record| render_console_record(record, false))
-            .collect::<Vec<_>>();
-        append_console_eviction_notice(&mut lines, records.evicted);
-        return ConsoleRecordsPresentation {
-            text: console_lines_presentation(&lines),
-            w4_state_writes: 0,
-        };
-    }
-
-    let mut lines = Vec::new();
-    let mut state_writes = 0;
-    let mut index = 0;
-    while index < records.records.len() {
-        let first = &records.records[index];
-        let key = console_presentation_key(first);
-        state_writes += 1;
-        let mut end = index + 1;
-        while end < records.records.len() && console_presentation_key(&records.records[end]) == key
         {
-            end += 1;
+            write_console_line(&mut text, record, false);
+        }
+    } else {
+        let mut index = 0;
+        while index < records.records.len() {
+            let first = &records.records[index];
+            let key = console_presentation_key(first);
             state_writes += 1;
+            let mut end = index + 1;
+            while end < records.records.len()
+                && console_presentation_key(&records.records[end]) == key
+            {
+                end += 1;
+                state_writes += 1;
+            }
+            let count = end - index;
+            if console_message_rank(&first.message_type) <= threshold {
+                write_console_line(&mut text, first, true);
+                if count != 1 {
+                    let _ = write!(text, " (repeated {count} times)");
+                }
+            }
+            index = end;
         }
-        let count = end - index;
-        if console_message_rank(&first.message_type) <= threshold {
-            let rendered = render_console_record(first, true);
-            lines.push(if count == 1 {
-                rendered
-            } else {
-                format!("{rendered} (repeated {count} times)")
-            });
-        }
-        index = end;
     }
     // Adjacency is evaluated on the unfiltered structured stream. Therefore a
     // hidden-severity record and every navigation boundary separate otherwise
     // identical visible records, as required by the W4 contract.
-    append_console_eviction_notice(&mut lines, records.evicted);
+    append_console_eviction_notice(&mut text, records.evicted);
     ConsoleRecordsPresentation {
-        text: console_lines_presentation(&lines),
+        text: console_lines_presentation(text),
         w4_state_writes: state_writes,
     }
 }
 
-fn append_console_eviction_notice(lines: &mut Vec<String>, evicted: u64) {
+fn append_console_eviction_notice(text: &mut String, evicted: u64) {
     if evicted > 0 {
-        lines.push(format!(
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        let _ = write!(
+            text,
             "(console ring buffer evicted {evicted} earlier matching-scope records)"
-        ));
+        );
     }
 }
 
-fn console_lines_presentation(lines: &[String]) -> String {
-    if lines.is_empty() {
+fn console_lines_presentation(text: String) -> String {
+    if text.is_empty() {
         "(no console messages)".to_owned()
     } else {
-        lines.join("\n")
+        text
     }
 }
 
@@ -6323,7 +6326,7 @@ fn network_list_presentation(lines: &[String], hidden_static: Option<usize>) -> 
     output
 }
 
-fn console_presentation_key(record: &ConsoleRecord) -> ConsolePresentationKey {
+fn console_presentation_key(record: &ConsoleRecord) -> ConsolePresentationKey<'_> {
     ConsolePresentationKey {
         navigation_epoch: record.navigation_epoch,
         severity: console_level_name(&record.message_type),
@@ -6331,10 +6334,19 @@ fn console_presentation_key(record: &ConsoleRecord) -> ConsolePresentationKey {
     }
 }
 
-fn normalize_console_text(text: &str) -> String {
+fn normalize_console_text(text: &str) -> Cow<'_, str> {
     // W4 normalization is deliberately limited to ASCII space and tab: trim
     // them at the edges and collapse interior runs to one ASCII space. Other
     // whitespace (including NBSP, em-space, and line breaks) remains distinct.
+    // Text that the pass would return unchanged is borrowed instead of copied;
+    // it is most console text, and dedup asks for the key twice per record.
+    if !text.contains('\t')
+        && !text.starts_with(' ')
+        && !text.ends_with(' ')
+        && !text.contains("  ")
+    {
+        return Cow::Borrowed(text);
+    }
     let mut normalized = String::with_capacity(text.len());
     let mut pending_ascii_space = false;
     for character in text.chars() {
@@ -6350,15 +6362,20 @@ fn normalize_console_text(text: &str) -> String {
             normalized.push(character);
         }
     }
-    normalized
+    Cow::Owned(normalized)
 }
 
 fn console_message_rank(message_type: &str) -> u8 {
-    match message_type.to_ascii_lowercase().as_str() {
-        "error" => 0,
-        "warning" | "warn" => 1,
-        "debug" => 3,
-        _ => 2,
+    if message_type.eq_ignore_ascii_case("error") {
+        0
+    } else if message_type.eq_ignore_ascii_case("warning")
+        || message_type.eq_ignore_ascii_case("warn")
+    {
+        1
+    } else if message_type.eq_ignore_ascii_case("debug") {
+        3
+    } else {
+        2
     }
 }
 
@@ -8284,11 +8301,110 @@ mod tests {
         }
     }
 
-    fn console_records(records: Vec<ConsoleRecord>) -> ConsoleRecords {
-        ConsoleRecords {
-            records,
+    fn console_records(records: Vec<ConsoleRecord>) -> SharedConsoleRecords {
+        SharedConsoleRecords {
+            records: records.into_iter().map(std::sync::Arc::new).collect(),
             navigation_epoch: 2,
             evicted: 0,
+        }
+    }
+
+    #[test]
+    fn console_presentation_writes_the_answer_once_from_shared_records() {
+        // Rendering 1,000 retained records used to build a String per line, a
+        // Vec of them, and a join, on top of a copy of every record out of the
+        // ring. The answer is now written once into one buffer, and the records
+        // are shared. Restoring any per-record copy fails this bound.
+        const PRESENTATION_ALLOCATIONS: u64 = 24;
+        let records = console_records(
+            (0..1_000)
+                .map(|index| {
+                    console_record(
+                        0,
+                        "log",
+                        "file:///fixture/console.html",
+                        &format!("tick {index} {} Object", index * 2),
+                    )
+                })
+                .collect(),
+        );
+        let (presentation, calls) = crate::allocation_counter::count_calls(|| {
+            console_records_presentation(&records, ConsoleLevel::Info, true)
+        });
+        assert!(presentation.text.len() > 20_000);
+        assert_eq!(presentation.w4_state_writes, 1_000);
+        assert!(
+            calls <= PRESENTATION_ALLOCATIONS,
+            "rendering 1,000 console lines cost {calls} allocations; the answer is being \
+             rebuilt per line again"
+        );
+    }
+
+    #[test]
+    fn console_normalization_and_rank_match_the_ascii_rules() {
+        fn reference_normalize(text: &str) -> String {
+            let mut normalized = String::with_capacity(text.len());
+            let mut pending_ascii_space = false;
+            for character in text.chars() {
+                if matches!(character, ' ' | '\t') {
+                    if !normalized.is_empty() {
+                        pending_ascii_space = true;
+                    }
+                } else {
+                    if pending_ascii_space {
+                        normalized.push(' ');
+                        pending_ascii_space = false;
+                    }
+                    normalized.push(character);
+                }
+            }
+            normalized
+        }
+        fn reference_rank(message_type: &str) -> u8 {
+            match message_type.to_ascii_lowercase().as_str() {
+                "error" => 0,
+                "warning" | "warn" => 1,
+                "debug" => 3,
+                _ => 2,
+            }
+        }
+        for text in [
+            "plain",
+            "a b",
+            "a\tb",
+            "a  b",
+            " a",
+            "a ",
+            "a \t b",
+            "",
+            "\t",
+            "   ",
+            "日本語  text\t",
+        ] {
+            assert_eq!(
+                normalize_console_text(text).as_ref(),
+                reference_normalize(text),
+                "normalization changed for {text:?}"
+            );
+        }
+        for severity in [
+            "log",
+            "LOG",
+            "warning",
+            "Warn",
+            "error",
+            "ERROR",
+            "assert",
+            "debug",
+            "DEBUG",
+            "trace",
+            "日本語",
+        ] {
+            assert_eq!(
+                console_message_rank(severity),
+                reference_rank(severity),
+                "rank changed for {severity:?}"
+            );
         }
     }
 
@@ -8318,7 +8434,7 @@ mod tests {
     }
 
     struct FixturePageRecordSource {
-        console: ConsoleRecords,
+        console: SharedConsoleRecords,
         network: NetworkRecords,
     }
 
@@ -8327,7 +8443,7 @@ mod tests {
             &mut self,
             _include_previous_navigations: bool,
             _clear: bool,
-        ) -> Result<ConsoleRecords, Error> {
+        ) -> Result<SharedConsoleRecords, Error> {
             Ok(self.console.clone())
         }
 
@@ -8342,7 +8458,7 @@ mod tests {
 
     fn actor_with_record_source(
         config: ActorConfig,
-        console: ConsoleRecords,
+        console: SharedConsoleRecords,
         network: NetworkRecords,
     ) -> BrowserState {
         BrowserState {
@@ -15176,5 +15292,65 @@ document.visibilityState
         })
         .await
         .expect("join physical proof test");
+    }
+}
+
+/// Test-only allocation counter. The console read path's work-removal gate
+/// bounds the heap allocations one presentation costs, so restoring a copy per
+/// record (or a String per line) fails it. The counter is per thread, so tests
+/// that run in parallel do not share it.
+#[cfg(test)]
+mod allocation_counter {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static CALLS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) struct Counter;
+
+    unsafe impl GlobalAlloc for Counter {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count();
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count();
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count();
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    fn count() {
+        let _ = ARMED.try_with(|armed| {
+            if armed.get() {
+                CALLS.with(|calls| calls.set(calls.get() + 1));
+            }
+        });
+    }
+
+    #[global_allocator]
+    static GLOBAL: Counter = Counter;
+
+    /// Allocations the closure makes on this thread.
+    pub(crate) fn count_calls<T>(work: impl FnOnce() -> T) -> (T, u64) {
+        CALLS.with(|calls| calls.set(0));
+        ARMED.with(|armed| armed.set(true));
+        let value = work();
+        ARMED.with(|armed| armed.set(false));
+        (value, CALLS.with(Cell::get))
     }
 }
