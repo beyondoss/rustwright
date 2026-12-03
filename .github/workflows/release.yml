@@ -26,14 +26,15 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   MACOSX_DEPLOYMENT_TARGET: "11.0"
-  # Pinned by exact version: the macOS PGO cell links a profiling runtime, and
-  # the runner image's clang moved to a version that rejects rustc's newer
-  # instrumentation ("Runtime and instrumentation version mismatch"). A floating
-  # `stable` let that happen between v0.3.7 and v0.3.8; pin it and bump on purpose.
+  # Pinned by exact version. A floating `stable` moved rustc's profile
+  # instrumentation to raw version 11 at 1.99, which the runner's clang runtime
+  # (10) rejects; that broke the macOS PGO cell between v0.3.7 and v0.3.8. Pin the
+  # toolchain and bump it on purpose.
   RUSTWRIGHT_RUST_TOOLCHAIN: "1.100.1"
-  # Newest first; the resolver keeps the first one whose instrumented binary
-  # writes a .profraw against the Xcode clang runtime on the runner.
-  RUSTWRIGHT_PGO_TOOLCHAIN_CANDIDATES: "1.99 1.98 1.97 1.96 1.95"
+  # Apple clang 17's profiling runtime is raw version 10 and rustc 1.99 writes 11;
+  # 1.98 is the newest toolchain that still writes 10 (verified from the profraw
+  # header of 1.95 through 1.99).
+  RUSTWRIGHT_PGO_TOOLCHAIN_DARWIN: "1.98"
 
 jobs:
   build:
@@ -151,53 +152,25 @@ jobs:
       # Plain musl CLI/MCP builds use cargo-zigbuild alone (no tools/zig-cc).
       # Musl MCP PGO uses musl-gcc: Zig cannot link __llvm_profile_runtime.
 
-      - name: Resolve the PGO toolchain
+      - name: Select the PGO toolchain
         if: ${{ matrix.pgo }}
         shell: bash
         run: |
           set -euo pipefail
-          # rustc's instrumentation and the clang-provided profiling runtime must
-          # carry the same profile raw version, and the two move independently: the
-          # image's clang 17 runtime is version 10, while current stable writes 11.
-          # Probe the candidates against the runtime the build will actually use and
-          # keep the newest one whose instrumented binary writes a .profraw.
-          if [ "$(uname -s)" != "Darwin" ]; then
-            echo "RUSTWRIGHT_PGO_TOOLCHAIN=${RUSTWRIGHT_RUST_TOOLCHAIN}" >> "$GITHUB_ENV"
-            exit 0
+          # rustc's instrumentation and the clang-provided profiling runtime carry a
+          # raw version that has to match, and the macOS runner's clang 17 runtime is
+          # 10. rustc 1.99 moved its instrumentation to 11, so the macOS PGO cell
+          # builds with the newest toolchain that still writes 10; Linux PGO keeps
+          # the release toolchain, whose runtime comes from its own sysroot.
+          if [ "$(uname -s)" = "Darwin" ]; then
+            version="${RUSTWRIGHT_PGO_TOOLCHAIN_DARWIN}"
+            rustup toolchain install "$version" --profile minimal --no-self-update \
+              --component llvm-tools-preview
+          else
+            version="${RUSTWRIGHT_RUST_TOOLCHAIN}"
           fi
-          probe_dir="${RUNNER_TEMP}/pgo-probe"
-          mkdir -p "$probe_dir"
-          printf 'fn main() {}\n' > "${probe_dir}/probe.rs"
-          chosen=""
-          for version in ${RUSTWRIGHT_PGO_TOOLCHAIN_CANDIDATES}; do
-            if ! rustup toolchain install "$version" --profile minimal --no-self-update \
-                --component llvm-tools-preview >/dev/null 2>&1; then
-              echo "==> ${version}: install failed"
-              continue
-            fi
-            dir="${probe_dir}/${version}"
-            mkdir -p "$dir"
-            if ! rustc "+${version}" -Cprofile-generate="$dir" -o "${dir}/probe" \
-                "${probe_dir}/probe.rs" 2>/dev/null; then
-              echo "==> ${version}: instrumented build failed"
-              continue
-            fi
-            LLVM_PROFILE_FILE="${dir}/probe-%p.profraw" "${dir}/probe" 2>"${dir}/stderr" || true
-            # A rejected profile still leaves a file behind, so require a non-empty
-            # .profraw *and* no version error before accepting a candidate.
-            profraw="$(find "$dir" -name '*.profraw' -size +0 | head -1)"
-            echo "==> ${version}: $(rustc "+${version}" --version), profraw=${profraw:-none}, stderr=$(head -1 "${dir}/stderr")"
-            if [ -z "$profraw" ] || grep -q "version mismatch" "${dir}/stderr"; then
-              continue
-            fi
-            chosen="$version"
-            break
-          done
-          if [ -z "$chosen" ]; then
-            echo "::error::no candidate toolchain writes a .profraw against this runtime (${RUSTWRIGHT_PGO_TOOLCHAIN_CANDIDATES})"
-            exit 1
-          fi
-          echo "RUSTWRIGHT_PGO_TOOLCHAIN=${chosen}" >> "$GITHUB_ENV"
+          echo "RUSTWRIGHT_PGO_TOOLCHAIN=${version}" >> "$GITHUB_ENV"
+          rustc "+${version}" --version
 
       - name: Build ${{ matrix.crate }} (${{ matrix.target }})
         shell: bash
