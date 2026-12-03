@@ -153,17 +153,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The instrumented binary links the profiling runtime of whichever clang
-          # drives the link, and its version has to match rustc's instrumentation.
-          # Selecting the developer dir alone left `cc` on the image's Command Line
-          # Tools (Apple clang 17, no .profraw written), so pin the compiler at the
-          # PATH level too: the same Xcode v0.3.7 was built with.
-          xcode=/Applications/Xcode_16.4.app
-          sudo xcode-select -s "$xcode"
-          export PATH="$xcode/usr/bin:$PATH"
-          export CC="$xcode/usr/bin/clang" CXX="$xcode/usr/bin/clang++" AR="$xcode/usr/bin/ar"
-          echo "$xcode/usr/bin" >> "$GITHUB_PATH"
-          for name in CC CXX AR; do echo "${name}=${!name}" >> "$GITHUB_ENV"; done
+          # The instrumented binary links the profiling runtime of the clang that
+          # drives the link, and that runtime's version has to match rustc's
+          # instrumentation. The image default is Apple clang 17, whose runtime this
+          # rustc rejects (training writes no .profraw), so build with an older
+          # Xcode. The PATH-level CC override is unnecessary: `cc` follows
+          # xcode-select, and pinning there keeps the linker driver and the cc-rs
+          # builds on one compiler.
+          pinned=""
+          for version in 16.1 16.0; do
+            if [ -d "/Applications/Xcode_${version}.app" ]; then
+              pinned="/Applications/Xcode_${version}.app"
+              break
+            fi
+          done
+          if [ -z "$pinned" ]; then
+            echo "::error::no Xcode 16.x toolchain on this image (looked for 16.1, 16.0)"
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          sudo xcode-select -s "$pinned"
+          echo "pinned ${pinned}"
           xcode-select -p
           command -v cc
           cc --version | head -1
