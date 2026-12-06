@@ -15468,6 +15468,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn launch_uses_the_pipe_unless_a_debugging_port_is_requested() {
+        let _guard = browser_test_lock().lock().await;
+        if chromium().executable_path().is_none() {
+            return;
+        }
+        let (default, with_port) = tokio::task::spawn_blocking(|| {
+            let default = chromium()
+                .launch(LaunchOptions::default())
+                .expect("launch with the default transport");
+            let default_endpoint = default.ws_endpoint();
+            default.close().expect("close default browser");
+            let with_port = chromium()
+                .launch(LaunchOptions::default().arg("--remote-debugging-port=0"))
+                .expect("launch with a debugging port");
+            let port_endpoint = with_port.ws_endpoint();
+            with_port.close().expect("close debugging-port browser");
+            (default_endpoint, port_endpoint)
+        })
+        .await
+        .expect("launch worker");
+        if cfg!(unix) && std::env::var_os("RUSTWRIGHT_CDP_TRANSPORT").is_none() {
+            assert_eq!(default, "pipe://chromium");
+        }
+        assert!(with_port.starts_with("ws://"), "{with_port}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn physical_click_succeeds_on_non_frontmost_focus_emulated_page() {
         let _guard = browser_test_lock().lock().await;
         if chromium().executable_path().is_none() {
@@ -15476,7 +15503,11 @@ mod tests {
         }
         tokio::task::spawn_blocking(|| {
             let server = ActionFixtureServer::start();
-            let mut launch_options = LaunchOptions::default().arg("--no-proxy-server");
+            // This test talks to the browser's WebSocket endpoint, so it asks for a
+            // debugging port (which keeps the WebSocket transport).
+            let mut launch_options = LaunchOptions::default()
+                .arg("--no-proxy-server")
+                .arg("--remote-debugging-port=0");
             launch_options.ignore_default_args.extend([
                 "--disable-background-timer-throttling".to_owned(),
                 "--disable-renderer-backgrounding".to_owned(),

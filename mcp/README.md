@@ -109,6 +109,7 @@ temp directory as screenshots and last until the server shuts down.
 | `RUSTWRIGHT_MCP_CDP_HEADERS` | JSON object containing headers for the remote CDP connection. |
 | `RUSTWRIGHT_MCP_CDP_TIMEOUT_MS` | Positive remote connection timeout in milliseconds. |
 | `RUSTWRIGHT_MCP_TOOL_TIMEOUT_MS` | Browser tool timeout in milliseconds. |
+| `RUSTWRIGHT_CDP_TRANSPORT` | How the engine talks to a Chromium it launches: `pipe` (the default on Unix, faster to start, and Chromium exits with its parent) or `websocket`. Launching with `--remote-debugging-port` always uses `websocket`. |
 | `RUSTWRIGHT_MCP_ACTION_TIMEOUT_MS` | How long a click or hover waits for its element to become actionable (default 10000). When it runs out, the error says why, for example `covered by <button> "Accept cookies"`, instead of a bare tool timeout. |
 | `RUSTWRIGHT_MCP_TOOLSET` | Tool profile: `mirror` (default) or `lean`. |
 | `RUSTWRIGHT_MCP_ALLOW_EVAL` | Enable or disable `browser_evaluate`; defaults to enabled. |

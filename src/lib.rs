@@ -55132,12 +55132,17 @@ const WORKER_STEALTH_INIT_SCRIPT_TEMPLATE: &str = r#"
 })();
 "#;
 
-fn chromium_pipe_transport_requested() -> RwResult<bool> {
+/// The caller's explicit transport choice from `RUSTWRIGHT_CDP_TRANSPORT`:
+/// `Some(true)` for `pipe`, `Some(false)` for `websocket`, `None` to let the
+/// launcher pick. The default is the pipe on Unix: it starts about 20 ms
+/// sooner than discovering a WebSocket port, and Chromium exits with its
+/// parent instead of being left running when the parent is killed.
+fn chromium_pipe_transport_requested() -> RwResult<Option<bool>> {
     match env::var("RUSTWRIGHT_CDP_TRANSPORT") {
         Ok(value) if value == "pipe" => {
             #[cfg(unix)]
             {
-                Ok(true)
+                Ok(Some(true))
             }
             #[cfg(not(unix))]
             {
@@ -55146,11 +55151,12 @@ fn chromium_pipe_transport_requested() -> RwResult<bool> {
                 ))
             }
         }
-        Ok(value) if value.is_empty() || value == "websocket" => Ok(false),
+        Ok(value) if value == "websocket" => Ok(Some(false)),
+        Ok(value) if value.is_empty() => Ok(None),
         Ok(value) => Err(RwError::Message(format!(
             "unsupported RUSTWRIGHT_CDP_TRANSPORT value {value:?}; expected 'websocket' or 'pipe'"
         ))),
-        Err(_) => Ok(false),
+        Err(_) => Ok(None),
     }
 }
 
@@ -55380,7 +55386,12 @@ fn launch_chromium_process(
             ))
         })?;
     let user_debugging_port = remote_debugging_port_from_args(&options.args)?;
-    let use_pipe_transport = chromium_pipe_transport_requested()?;
+    // An explicit `--remote-debugging-port` needs a TCP listener, so it keeps
+    // the WebSocket transport unless the caller also forced the pipe (an error).
+    let use_pipe_transport = match chromium_pipe_transport_requested()? {
+        Some(choice) => choice,
+        None => cfg!(unix) && user_debugging_port.is_none(),
+    };
     if let Some(startup_probe) = startup_probe {
         startup_probe.set_transport(if use_pipe_transport {
             startup_timing::Transport::Pipe
