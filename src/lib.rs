@@ -28,7 +28,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyModule};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyModule, PyTuple};
 #[cfg(feature = "python")]
 use pyo3::IntoPyObjectExt;
 use serde::de::{MapAccess, SeqAccess, Visitor};
@@ -2666,6 +2666,22 @@ impl PyRustCancelToken {
 
     fn cancel(&self) {
         self.token.cancel();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    // Python dispatch and its cleanup share the existing atomic commit boundary.
+    // Cancellation can win before this callback, but cannot interrupt it halfway.
+    fn run_committed(
+        &self,
+        callback: &Bound<'_, PyAny>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: &Bound<'_, PyDict>,
+    ) -> PyResult<Py<PyAny>> {
+        let _commit = self.token.begin_physical_action().map_err(py_err)?;
+        callback.call(args, Some(kwargs)).map(Bound::unbind)
     }
 }
 
@@ -6724,6 +6740,22 @@ multiline-compatible = """4.5.6"""
             parse_key_chord("Control+NoSuchKey", BrowserKeyboardPlatform::Control).is_err(),
             "an unknown base key must fail before its modifier is pressed"
         );
+    }
+
+    #[test]
+    fn stealth_identity_override_keeps_the_browser_language() {
+        let identity = stealth_identity_override(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+             HeadlessChrome/149.0.7812.0 Safari/537.36",
+        );
+
+        let user_agent = identity["userAgent"].as_str().unwrap();
+        assert!(user_agent.contains("Chrome/149.0.7812.0"));
+        assert!(!user_agent.contains("Headless"));
+        assert!(identity["userAgentMetadata"].is_object());
+        // A language in this override replaces the browser's own
+        // Accept-Language header and navigator.languages on every page.
+        assert!(identity.get("acceptLanguage").is_none());
     }
 
     #[test]
@@ -20228,6 +20260,14 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[test]
+    fn stealth_init_script_keeps_the_native_worker_constructor() {
+        // A replaced constructor starts each worker from a blob URL. That
+        // breaks relative URLs and a `worker-src` policy, and a page can
+        // detect the replacement.
+        assert!(!stealth_init_script().contains("Worker"));
+    }
+
+    #[test]
     fn legacy_navigation_events_and_opt_in_details_report_both_navigation_classes() {
         let harness = navigation_test_harness(4);
         *harness.page.main_frame_id.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some("frame-1".to_owned());
@@ -32168,14 +32208,25 @@ impl PageFrameState {
             .insert(frame_id.to_string(), session_id.to_string());
         if let Some(previous_session_id) = previous_session_id.as_deref() {
             if previous_session_id != session_id {
-                self.invalidate_iframe_session_markers(previous_session_id);
-                if self
+                let previous_lost_its_root = self
                     .session_frames
                     .get(previous_session_id)
                     .map(String::as_str)
-                    == Some(frame_id)
-                {
+                    == Some(frame_id);
+                if previous_lost_its_root {
                     self.session_frames.remove(previous_session_id);
+                }
+                // The markers belong to a session, not to a frame. A session that had this
+                // frame as a local child keeps its own root frame when the frame gets a
+                // session of its own (an iframe in a cross-origin iframe), and its setup
+                // stays valid. Without its markers, its root frame is never routable again.
+                if previous_lost_its_root
+                    || !self
+                        .frame_sessions
+                        .values()
+                        .any(|owner| owner == previous_session_id)
+                {
+                    self.invalidate_iframe_session_markers(previous_session_id);
                 }
             }
         }
@@ -32325,7 +32376,11 @@ impl PageFrameState {
             .next_attachment_generation
             .checked_add(1)
             .expect("frame attachment generation overflow");
-        self.invalidate_iframe_session_markers(&session_id);
+        // A session that hosts this frame as a local child keeps its own root frame, and its
+        // setup stays valid. Only a session that loses its root frame loses its markers.
+        if self.session_frames.get(&session_id).map(String::as_str) == Some(frame_id) {
+            self.invalidate_iframe_session_markers(&session_id);
+        }
         self.frame_session_errors.remove(frame_id);
         let link = FrameSwapLink {
             losing_session_id: session_id,
@@ -41386,7 +41441,7 @@ impl PyPage {
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, locator_index, action_json, timeout_ms=None))]
+    #[pyo3(signature = (locator_json, locator_index, action_json, timeout_ms=None, cancel=None))]
     fn dispatch_locator_pointer_action(
         &self,
         py: Python<'_>,
@@ -41394,6 +41449,7 @@ impl PyPage {
         locator_index: usize,
         action_json: &str,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<()> {
         let action = serde_json::from_str::<Value>(action_json)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -41402,6 +41458,7 @@ impl PyPage {
         let client = Arc::clone(&browser.client);
         let locator_json = locator_json.to_string();
         let timeout = BrowserInner::command_timeout(timeout_ms);
+        let cancel = cancel.map(|cancel| cancel.token.clone());
 
         py.detach(move || {
             browser.block_on(async move {
@@ -41419,7 +41476,7 @@ impl PyPage {
                     action.get(name).and_then(Value::as_i64).unwrap_or(default)
                 };
                 let position = action.get("position").and_then(Value::as_object);
-                let resolved = resolve_locator_point(
+                let resolved = cancelable(cancel.clone(), resolve_locator_point(
                     Arc::clone(&page),
                     &locator_json,
                     locator_index,
@@ -41428,7 +41485,7 @@ impl PyPage {
                     None,
                     false,
                     deadline,
-                )
+                ))
                 .await?;
                 let top_x = number("targetX")?;
                 let top_y = number("targetY")?;
@@ -41441,6 +41498,7 @@ impl PyPage {
 
                 match kind {
                     "click" => {
+                        let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
                         let button = action
                             .get("button")
                             .and_then(Value::as_str)
@@ -41464,6 +41522,7 @@ impl PyPage {
                         .await?;
                     }
                     "hover" => {
+                        let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
                         dispatch_mouse_move_sequence_in_session(
                             &client,
                             &resolved.session_id,
@@ -41479,6 +41538,7 @@ impl PyPage {
                         .await?;
                     }
                     "tap" => {
+                        let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
                         client
                             .send(
                                 "Input.dispatchTouchEvent",
@@ -41517,7 +41577,7 @@ impl PyPage {
                             .and_then(Value::as_str)
                             .ok_or_else(|| RwError::Message("drag action is missing target locator".to_string()))?;
                         let target_position = action.get("targetPosition").and_then(Value::as_object);
-                        let target = resolve_locator_point(
+                        let target = cancelable(cancel.clone(), resolve_locator_point(
                             Arc::clone(&page),
                             target_locator_json,
                             integer("targetIndex", 0).max(0) as usize,
@@ -41526,13 +41586,14 @@ impl PyPage {
                             None,
                             false,
                             deadline,
-                        )
+                        ))
                         .await?;
                         if target.session_id != resolved.session_id {
                             return Err(RwError::Message(
                                 "drag source and target must belong to the same CDP target".to_string(),
                             ));
                         }
+                        let _commit = cancel.as_ref().map(CancelToken::begin_physical_action).transpose()?;
                         dispatch_mouse_move_sequence_in_session(
                             &client,
                             &resolved.session_id,
@@ -42534,35 +42595,44 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None))]
+    #[pyo3(signature = (expression, arg_json=None, timeout_ms=None, cancel=None))]
     fn evaluate_handle(
         &self,
         expression: &str,
         arg_json: Option<&str>,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
         let expression = make_evaluate_expression(expression, arg_json);
-        self.evaluate_handle_expression(&expression, timeout_ms)
+        let cancel = cancel.map(|cancel| cancel.token.clone());
+        self.evaluate_handle_expression(&expression, timeout_ms, cancel)
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (function_declaration, arguments_json, return_by_value=true, timeout_ms=None))]
+    #[pyo3(signature = (function_declaration, arguments_json, return_by_value=true, timeout_ms=None, cancel=None))]
     fn evaluate_with_call_arguments(
         &self,
         function_declaration: &str,
         arguments_json: &str,
         return_by_value: bool,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
         let arguments = serde_json::from_str::<Value>(arguments_json)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let cancel = cancel.map(|cancel| cancel.token.clone());
         if return_by_value {
             return self
-                .call_function_in_default_context(function_declaration, Some(arguments), timeout_ms)
+                .call_function_in_default_context(
+                    function_declaration,
+                    Some(arguments),
+                    timeout_ms,
+                    cancel,
+                )
                 .map_err(py_err);
         }
         let global_payload = self
-            .evaluate_handle_expression("globalThis", timeout_ms)
+            .evaluate_handle_expression("globalThis", timeout_ms, cancel.clone())
             .map_err(py_err)?;
         let global = serde_json::from_str::<Value>(&global_payload)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -42570,7 +42640,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             .get("objectId")
             .and_then(Value::as_str)
             .ok_or_else(|| PyRuntimeError::new_err("CDP did not return a global object handle"))?;
-        let result = self.call_function_on_handle(
+        let result = self.call_function_on_handle_before_cancel(
             object_id,
             function_declaration,
             Some(arguments),
@@ -42578,6 +42648,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
             timeout_ms,
             None,
             None,
+            cancel,
         );
         let _ = self.js_handle_dispose(object_id, timeout_ms, None);
         result.map_err(py_err)
@@ -42984,7 +43055,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, index, options_json, timeout_ms=None))]
+    #[pyo3(signature = (locator_json, index, options_json, timeout_ms=None, cancel=None))]
     fn locator_probe_state(
         &self,
         py: Python<'_>,
@@ -42992,16 +43063,18 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         index: usize,
         options_json: &str,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<String> {
         let body = locator_probe_state_body(options_json).map_err(py_err)?;
         let page = Arc::clone(&self.inner);
         let locator_json = locator_json.to_string();
         let timeout = BrowserInner::command_timeout(timeout_ms);
+        let cancel = cancel.map(|cancel| cancel.token.clone());
         py.detach(move || {
             let browser = Arc::clone(&page.browser);
-            browser.block_on(async move {
+            browser.block_on(cancelable(cancel, async move {
                 evaluate_locator_action_for_page(page, locator_json, index, body, timeout).await
-            })
+            }))
         })
         .map_err(py_err)
     }
@@ -43250,7 +43323,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         text: &str,
         timeout_ms: Option<f64>,
     ) -> PyResult<()> {
-        self.type_text_native(locator_json, index, text, None, timeout_ms)
+        self.type_text_native(locator_json, index, text, None, timeout_ms, None)
     }
 
     fn keyboard_primary_modifier(&self) -> &'static str {
@@ -43359,7 +43432,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         .to_string())
     }
 
-    #[pyo3(signature = (locator_json, index, text, delay_ms=None, timeout_ms=None))]
+    #[pyo3(signature = (locator_json, index, text, delay_ms=None, timeout_ms=None, cancel=None))]
     fn type_text_native(
         &self,
         locator_json: &str,
@@ -43367,6 +43440,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         text: &str,
         delay_ms: Option<f64>,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<()> {
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
@@ -43374,6 +43448,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let text = text.to_string();
         let deadline = OperationDeadline::new(native_input_timeout(timeout_ms));
         let delay = native_input_delay(delay_ms);
+        let cancel = cancel.map(|cancel| cancel.token.clone());
         browser
             .block_on(type_locator_for_native_input(
                 &page,
@@ -43383,12 +43458,12 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 delay,
                 deadline,
                 InputDispatchPolicy::ActionDeadline,
-                None,
+                cancel.as_ref(),
             ))
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (locator_json, index, key, delay_ms=None, timeout_ms=None))]
+    #[pyo3(signature = (locator_json, index, key, delay_ms=None, timeout_ms=None, cancel=None))]
     fn press_key_native(
         &self,
         locator_json: &str,
@@ -43396,6 +43471,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         key: &str,
         delay_ms: Option<f64>,
         timeout_ms: Option<f64>,
+        cancel: Option<PyRef<'_, PyRustCancelToken>>,
     ) -> PyResult<()> {
         let page = Arc::clone(&self.inner);
         let browser = Arc::clone(&page.browser);
@@ -43403,6 +43479,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
         let key = key.to_string();
         let deadline = OperationDeadline::new(native_input_timeout(timeout_ms));
         let delay = native_input_delay(delay_ms);
+        let cancel = cancel.map(|cancel| cancel.token.clone());
         browser
             .block_on(press_locator_for_native_input(
                 &page,
@@ -43412,7 +43489,7 @@ return win.__rustwrightCleanupDrag ? win.__rustwrightCleanupDrag() : false;
                 delay,
                 deadline,
                 InputDispatchPolicy::ActionDeadline,
-                None,
+                cancel.as_ref(),
             ))
             .map_err(py_err)
     }
@@ -45670,10 +45747,17 @@ impl PyPage {
         evaluate_expression_for_page(Arc::clone(&self.inner), expression.to_string(), timeout_ms)
     }
 
+    /// Evaluates `expression` in the main frame and returns a remote handle.
+    ///
+    /// The evaluation awaits a returned promise for up to `timeout_ms`. A
+    /// cancelled `cancel` token ends that wait at once, so the calling thread
+    /// does not stay blocked on a promise that nobody awaits any more. The
+    /// code in the page is not interrupted.
     fn evaluate_handle_expression(
         &self,
         expression: &str,
         timeout_ms: Option<f64>,
+        cancel: Option<CancelToken>,
     ) -> RwResult<String> {
         let page = Arc::clone(&self.inner);
         let expression = expression.to_string();
@@ -45681,7 +45765,7 @@ impl PyPage {
         let browser = Arc::clone(&page.browser);
         let client = Arc::clone(&browser.client);
         let session_id = page.session_id.clone();
-        browser.block_on(async move {
+        browser.block_on(cancelable(cancel, async move {
             let result = client
                 .send(
                     "Runtime.evaluate",
@@ -45696,7 +45780,7 @@ impl PyPage {
                 )
                 .await?;
             runtime_result_to_remote_object_with_session(&result, &session_id)
-        })
+        }))
     }
 
     fn call_function_in_default_context(
@@ -45704,6 +45788,7 @@ impl PyPage {
         function_declaration: &str,
         arguments: Option<Value>,
         timeout_ms: Option<f64>,
+        cancel: Option<CancelToken>,
     ) -> RwResult<String> {
         let page = Arc::clone(&self.inner);
         let function_declaration = function_declaration.to_string();
@@ -45718,7 +45803,7 @@ impl PyPage {
             .as_deref()
             .map(|frame_id| format!("frame:{frame_id}"));
         let realm = client.serializer_realm_key(&session_id, realm_identity.as_deref());
-        browser.block_on(async move {
+        browser.block_on(cancelable(cancel, async move {
             let result = call_function_in_context_with_serialized_result_before(
                 &client,
                 &realm,
@@ -45729,7 +45814,7 @@ impl PyPage {
             )
             .await?;
             runtime_serialized_result_to_json(&result)
-        })
+        }))
     }
 
     fn call_function_on_handle(
@@ -45742,6 +45827,33 @@ impl PyPage {
         session_id: Option<&str>,
         realm_identity: Option<&str>,
     ) -> RwResult<String> {
+        self.call_function_on_handle_before_cancel(
+            object_id,
+            function_declaration,
+            arguments,
+            return_by_value,
+            timeout_ms,
+            session_id,
+            realm_identity,
+            None,
+        )
+    }
+
+    /// Calls a function on a remote object. A cancelled `cancel` token ends the
+    /// wait for the reply at once, which matters when the function returns a
+    /// promise that the page never settles.
+    #[allow(clippy::too_many_arguments)]
+    fn call_function_on_handle_before_cancel(
+        &self,
+        object_id: &str,
+        function_declaration: &str,
+        arguments: Option<Value>,
+        return_by_value: bool,
+        timeout_ms: Option<f64>,
+        session_id: Option<&str>,
+        realm_identity: Option<&str>,
+        cancel: Option<CancelToken>,
+    ) -> RwResult<String> {
         let page = Arc::clone(&self.inner);
         let object_id = object_id.to_string();
         let function_declaration = function_declaration.to_string();
@@ -45752,7 +45864,7 @@ impl PyPage {
             .map(ToString::to_string)
             .unwrap_or_else(|| page.session_id.clone());
         let realm = client.serializer_realm_key(&session_id, realm_identity);
-        browser.block_on(async move {
+        browser.block_on(cancelable(cancel, async move {
             let result = if return_by_value {
                 call_function_with_serialized_result_before(
                     &client,
@@ -45783,7 +45895,7 @@ impl PyPage {
             } else {
                 runtime_result_to_remote_object_with_session(&result, &session_id)
             }
-        })
+        }))
     }
 
     fn evaluate_locator(
@@ -54473,6 +54585,23 @@ async fn refresh_page_frame_tree(page: &Arc<PageInner>, timeout: Duration) -> Rw
     Ok(())
 }
 
+/// The identity override that every page session receives.
+///
+/// It removes the headless marker from the browser's own user agent and sends
+/// the matching client hints. It carries no `acceptLanguage`: Chromium then
+/// keeps the `Accept-Language` header and `navigator.languages` that the
+/// browser already has, from `--lang`, `--accept-lang`, or the profile of a
+/// browser that Rustwright attached to. A context `locale` sets both values
+/// explicitly through `set_user_agent`.
+fn stealth_identity_override(browser_user_agent: &str) -> Value {
+    let user_agent = browser_user_agent.replace("HeadlessChrome/", "Chrome/");
+    let user_agent_metadata = stealth_user_agent_metadata(&user_agent, None);
+    json!({
+        "userAgent": user_agent,
+        "userAgentMetadata": user_agent_metadata,
+    })
+}
+
 async fn install_stealth_defaults(browser: &BrowserInner, session_id: &str) -> RwResult<()> {
     let cached_override = browser.stealth_user_agent_override.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
     let user_agent_override = if let Some(cached_override) = cached_override {
@@ -54491,15 +54620,7 @@ async fn install_stealth_defaults(browser: &BrowserInner, session_id: &str) -> R
         let override_value = version
             .get("userAgent")
             .and_then(Value::as_str)
-            .map(|user_agent| {
-                let user_agent = user_agent.replace("HeadlessChrome/", "Chrome/");
-                let user_agent_metadata = stealth_user_agent_metadata(&user_agent, None);
-                json!({
-                    "userAgent": user_agent,
-                    "acceptLanguage": "en-US,en",
-                    "userAgentMetadata": user_agent_metadata,
-                })
-            })
+            .map(stealth_identity_override)
             .unwrap_or(Value::Null);
         *browser.stealth_user_agent_override.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(override_value.clone());
         override_value
@@ -54518,7 +54639,7 @@ async fn install_stealth_defaults(browser: &BrowserInner, session_id: &str) -> R
     try_join_all([
         browser.client.send(
             "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": stealth_init_script.clone() }),
+            json!({ "source": stealth_init_script }),
             Some(session_id),
             Duration::from_secs(5),
         ),
@@ -54756,15 +54877,21 @@ fn stealth_user_agent_metadata(user_agent: &str, mobile: Option<bool>) -> Value 
     })
 }
 
-fn stealth_init_script() -> String {
-    STEALTH_INIT_SCRIPT_TEMPLATE.replace("__UA_ARCHITECTURE__", stealth_architecture())
+/// The script that every document runs first.
+///
+/// It must not replace the `Worker` constructor. A dedicated worker inherits
+/// the user agent override of its page. A replaced constructor starts the
+/// worker from a `blob:` URL, which breaks relative URLs in the worker and a
+/// `worker-src` policy, and a page can detect the replacement.
+fn stealth_init_script() -> &'static str {
+    STEALTH_INIT_SCRIPT
 }
 
 fn worker_stealth_init_script() -> String {
     WORKER_STEALTH_INIT_SCRIPT_TEMPLATE.replace("__UA_ARCHITECTURE__", stealth_architecture())
 }
 
-const STEALTH_INIT_SCRIPT_TEMPLATE: &str = r#"
+const STEALTH_INIT_SCRIPT: &str = r#"
 (() => {
   try {
     delete Navigator.prototype.webdriver;
@@ -55048,104 +55175,6 @@ const STEALTH_INIT_SCRIPT_TEMPLATE: &str = r#"
     try { Object.defineProperty(window, rejectionHandlerName, { value: rejectionHandler, configurable: true, enumerable: false, writable: true }); } catch (_) {}
     window.addEventListener('error', errorHandler, true);
     window.addEventListener('unhandledrejection', rejectionHandler, true);
-  } catch (_) {}
-  try {
-    const workerMarker = Symbol.for('nativeWorkerIdentityWrapped');
-    const NativeWorker = window.Worker;
-    if (typeof NativeWorker === 'function' && !NativeWorker[workerMarker]) {
-      const makeWorkerIdentitySource = () => {
-        const ua = String(navigator.userAgent || '');
-        const appVersion = String(navigator.appVersion || '');
-        const platform = String(navigator.platform || '');
-        const language = String(navigator.language || 'en-US');
-        const languages = Array.from(navigator.languages || [language]).map(String);
-        const chromeFullVersion = (ua.match(/Chrome\/([^\s]+)/) || [])[1] || '';
-        const fullVersionForBrand = brand => {
-          const name = String(brand.brand || '');
-          const version = String(brand.version || '');
-          if ((name === 'Chromium' || name === 'Google Chrome') && chromeFullVersion) return chromeFullVersion;
-          if (name === 'Not A(Brand') return '24.0.0.0';
-          return version;
-        };
-        const mapBrand = brand => ({
-          brand: String(brand.brand || ''),
-          version: String(brand.version || '')
-        });
-        const mapFullVersionBrand = brand => ({
-          brand: String(brand.brand || ''),
-          version: fullVersionForBrand(brand)
-        });
-        const uaBrands = navigator.userAgentData ? Array.from(navigator.userAgentData.brands || []).map(mapBrand) : [];
-        const uaData = navigator.userAgentData ? {
-          brands: uaBrands,
-          fullVersionList: uaBrands.map(mapFullVersionBrand),
-          mobile: !!navigator.userAgentData.mobile,
-          platform: String(navigator.userAgentData.platform || platform),
-          architecture: '__UA_ARCHITECTURE__'
-        } : null;
-        const uaDataJson = JSON.stringify(uaData);
-        return [
-          '(() => {',
-          '  const defineNavigatorValue = (name, value) => {',
-          '    try { Object.defineProperty(Object.getPrototypeOf(navigator), name, { get: () => value, configurable: true }); } catch (_) {}',
-          '    try { Object.defineProperty(navigator, name, { get: () => value, configurable: true }); } catch (_) {}',
-          '  };',
-          `  defineNavigatorValue('userAgent', ${JSON.stringify(ua)});`,
-          `  defineNavigatorValue('appVersion', ${JSON.stringify(appVersion)});`,
-          `  defineNavigatorValue('platform', ${JSON.stringify(platform)});`,
-          `  defineNavigatorValue('language', ${JSON.stringify(language)});`,
-          `  defineNavigatorValue('languages', ${JSON.stringify(languages)});`,
-          '  try { delete Object.getPrototypeOf(navigator).webdriver; } catch (_) {}',
-          '  try { delete navigator.webdriver; } catch (_) {}',
-          `  const uaData = ${uaDataJson};`,
-          '  if (uaData) {',
-          '    const data = {',
-          '      brands: uaData.brands,',
-          '      mobile: uaData.mobile,',
-          '      platform: uaData.platform,',
-          '      getHighEntropyValues: async hints => {',
-          '        const values = { brands: uaData.brands, mobile: uaData.mobile, platform: uaData.platform };',
-          '        for (const hint of hints || []) {',
-          "          if (hint === 'fullVersionList') values.fullVersionList = uaData.fullVersionList;",
-          "          if (hint === 'architecture') values.architecture = uaData.architecture;",
-          "          if (hint === 'bitness') values.bitness = '64';",
-          "          if (hint === 'model') values.model = '';",
-          "          if (hint === 'platformVersion') values.platformVersion = '';",
-          '        }',
-          '        return values;',
-          '      },',
-          '      toJSON: () => ({ brands: uaData.brands, mobile: uaData.mobile, platform: uaData.platform })',
-          '    };',
-          "    defineNavigatorValue('userAgentData', data);",
-          '  }',
-          '})();'
-        ].join('\n');
-      };
-      const WrappedWorker = function(scriptURL, options) {
-        try {
-          const workerOptions = options || {};
-          const absoluteUrl = new URL(String(scriptURL), location.href).href;
-          const identitySource = makeWorkerIdentitySource();
-          const source = workerOptions.type === 'module'
-            ? `${identitySource}\nimport ${JSON.stringify(absoluteUrl)};`
-            : `${identitySource}\nimportScripts(${JSON.stringify(absoluteUrl)});`;
-          const blobUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
-          return new NativeWorker(blobUrl, workerOptions);
-        } catch (_) {
-          return new NativeWorker(scriptURL, options);
-        }
-      };
-      WrappedWorker.prototype = NativeWorker.prototype;
-      try { Object.setPrototypeOf(WrappedWorker, NativeWorker); } catch (_) {}
-      try { Object.defineProperty(WrappedWorker, 'name', { value: 'Worker', configurable: true }); } catch (_) {}
-      try { Object.defineProperty(WrappedWorker, 'toString', { value: () => 'function Worker() { [native code] }', configurable: true }); } catch (_) {}
-      try { Object.defineProperty(WrappedWorker, workerMarker, { value: true }); } catch (_) {}
-      Object.defineProperty(window, 'Worker', {
-        value: WrappedWorker,
-        configurable: true,
-        writable: true
-      });
-    }
   } catch (_) {}
 })();
 "#;
