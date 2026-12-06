@@ -29141,22 +29141,13 @@ impl BrowserInner {
 
         let mut cleanup_error = None;
         if let Some(mut child) = self.process.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut exited = false;
-            while Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        exited = true;
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        cleanup_error = Some(error);
-                        break;
-                    }
+            let exited = match wait_for_child_exit(&mut child, Duration::from_secs(3)) {
+                Ok(exited) => exited,
+                Err(error) => {
+                    cleanup_error = Some(error);
+                    false
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            };
             if !exited {
                 let _ = child.kill();
                 let _ = process_guard::wait_and_unregister(&mut child);
@@ -29434,6 +29425,24 @@ impl Drop for BrowserInner {
     }
 }
 
+/// Wait for a child process to exit, polling quickly at first. Chromium
+/// normally exits within a few milliseconds of `Browser.close`; a fixed 50 ms
+/// poll made every close a multiple of 50 ms.
+fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    let mut interval = Duration::from_millis(1);
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(interval);
+        interval = (interval * 2).min(Duration::from_millis(25));
+    }
+}
+
 async fn close_browser_cleanup(browser: Arc<BrowserInner>) -> RwResult<()> {
     if browser.process.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some() {
         let client = Arc::clone(&browser.client);
@@ -29448,22 +29457,13 @@ async fn close_browser_cleanup(browser: Arc<BrowserInner>) -> RwResult<()> {
     tokio::task::spawn_blocking(move || -> RwResult<()> {
         let mut cleanup_error = None;
         if let Some(mut child) = browser.process.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut exited = false;
-            while Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        exited = true;
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        cleanup_error = Some(error);
-                        break;
-                    }
+            let exited = match wait_for_child_exit(&mut child, Duration::from_secs(3)) {
+                Ok(exited) => exited,
+                Err(error) => {
+                    cleanup_error = Some(error);
+                    false
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            };
             if !exited {
                 let _ = child.kill();
                 let _ = process_guard::wait_and_unregister(&mut child);
@@ -55132,12 +55132,17 @@ const WORKER_STEALTH_INIT_SCRIPT_TEMPLATE: &str = r#"
 })();
 "#;
 
-fn chromium_pipe_transport_requested() -> RwResult<bool> {
+/// The caller's explicit transport choice from `RUSTWRIGHT_CDP_TRANSPORT`:
+/// `Some(true)` for `pipe`, `Some(false)` for `websocket`, `None` to let the
+/// launcher pick. The default is the pipe on Unix: it starts about 20 ms
+/// sooner than discovering a WebSocket port, and Chromium exits with its
+/// parent instead of being left running when the parent is killed.
+fn chromium_pipe_transport_requested() -> RwResult<Option<bool>> {
     match env::var("RUSTWRIGHT_CDP_TRANSPORT") {
         Ok(value) if value == "pipe" => {
             #[cfg(unix)]
             {
-                Ok(true)
+                Ok(Some(true))
             }
             #[cfg(not(unix))]
             {
@@ -55146,11 +55151,12 @@ fn chromium_pipe_transport_requested() -> RwResult<bool> {
                 ))
             }
         }
-        Ok(value) if value.is_empty() || value == "websocket" => Ok(false),
+        Ok(value) if value == "websocket" => Ok(Some(false)),
+        Ok(value) if value.is_empty() => Ok(None),
         Ok(value) => Err(RwError::Message(format!(
             "unsupported RUSTWRIGHT_CDP_TRANSPORT value {value:?}; expected 'websocket' or 'pipe'"
         ))),
-        Err(_) => Ok(false),
+        Err(_) => Ok(None),
     }
 }
 
@@ -55380,7 +55386,12 @@ fn launch_chromium_process(
             ))
         })?;
     let user_debugging_port = remote_debugging_port_from_args(&options.args)?;
-    let use_pipe_transport = chromium_pipe_transport_requested()?;
+    // An explicit `--remote-debugging-port` needs a TCP listener, so it keeps
+    // the WebSocket transport unless the caller also forced the pipe (an error).
+    let use_pipe_transport = match chromium_pipe_transport_requested()? {
+        Some(choice) => choice,
+        None => cfg!(unix) && user_debugging_port.is_none(),
+    };
     if let Some(startup_probe) = startup_probe {
         startup_probe.set_transport(if use_pipe_transport {
             startup_timing::Transport::Pipe
