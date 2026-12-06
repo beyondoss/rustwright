@@ -18,6 +18,7 @@ pub(crate) use rustwright_agent::{
 
 const DEFAULT_CDP_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_ACTION_TIMEOUT_MS: u64 = 10_000;
 const MIN_TOOL_TIMEOUT_MS: u64 = 1_000;
 const MAX_TOOL_TIMEOUT_MS: u64 = 600_000;
 
@@ -34,6 +35,7 @@ impl BrowserActor {
             console_dedup: true,
             net_note: true,
             default_timeout: tool_timeout_from_env(),
+            action_timeout: action_timeout_from_env(),
             workspace: env::var_os("RUSTWRIGHT_MCP_WORKSPACE").map(Into::into),
         };
         Ok(Self {
@@ -65,6 +67,16 @@ fn tool_timeout_from_env() -> Duration {
         .as_deref()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(DEFAULT_TOOL_TIMEOUT_MS)
+        .clamp(MIN_TOOL_TIMEOUT_MS, MAX_TOOL_TIMEOUT_MS);
+    Duration::from_millis(timeout_ms)
+}
+
+fn action_timeout_from_env() -> Duration {
+    let timeout_ms = env::var("RUSTWRIGHT_MCP_ACTION_TIMEOUT_MS")
+        .ok()
+        .as_deref()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ACTION_TIMEOUT_MS)
         .clamp(MIN_TOOL_TIMEOUT_MS, MAX_TOOL_TIMEOUT_MS);
     Duration::from_millis(timeout_ms)
 }
