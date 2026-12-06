@@ -15188,6 +15188,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_walks_through_display_contents_wrappers() {
+        let _guard = browser_test_lock().lock().await;
+        if chromium().executable_path().is_none() {
+            return;
+        }
+        // MDN wraps its whole article in `<main style="display: contents">`:
+        // the element has no box of its own, but its children render. The MCP
+        // runs the distilled script and the CLI the legacy one; both must see it.
+        for distill in [true, false] {
+            let actor = BrowserActor::spawn_with_config(ActorConfig {
+                distill,
+                ..ActorConfig::default()
+            })
+            .expect("spawn browser actor");
+            let page = data_url(
+                "<main style='display:contents'>\
+             <h1>Article title</h1><button>Read more</button>\
+             <div style='display:contents'><p>Nested paragraph</p></div></main>",
+            );
+            let snapshot = actor
+                .execute_with_timeout(
+                    request_id(92_000 + i64::from(distill)),
+                    BrowserOp::Navigate(page),
+                    Duration::from_secs(20),
+                )
+                .await
+                .expect("navigate to display: contents fixture");
+            let text = output_text(&snapshot);
+            assert!(text.contains("Article title"), "distill={distill}: {text}");
+            assert!(
+                text.contains("Nested paragraph"),
+                "distill={distill}: {text}"
+            );
+            assert!(text.contains("Read more"), "distill={distill}: {text}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn killed_browser_is_reported_then_reset_for_the_next_call() {
         let _guard = browser_test_lock().lock().await;
         let Some(actor) = actor().await else {

@@ -60,6 +60,8 @@
     if (el.getAttribute('aria-hidden') === 'true') return false;
     const style = getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden') return false;
+    // `display: contents` has no box but its children render.
+    if (style.display === 'contents') return true;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 || rect.height > 0 || el.tagName === 'OPTION';
   };
