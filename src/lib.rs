@@ -29435,12 +29435,13 @@ impl Drop for BrowserInner {
     }
 }
 
-/// Wait for a child process to exit, polling quickly at first. Chromium
-/// normally exits within a few milliseconds of `Browser.close`; a fixed 50 ms
-/// poll made every close a multiple of 50 ms.
+/// Wait for a child process to exit. Chromium exits some tens of milliseconds
+/// after `Browser.close`. The poll interval stays at 2 ms: a doubling interval
+/// that reached 25 ms woke just after the exit and made a close take twice as
+/// long (63 ms at the median against 15 ms), and a check is one system call.
 fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> std::io::Result<bool> {
+    const POLL_INTERVAL: Duration = Duration::from_millis(2);
     let deadline = Instant::now() + timeout;
-    let mut interval = Duration::from_millis(1);
     loop {
         if child.try_wait()?.is_some() {
             return Ok(true);
@@ -29448,8 +29449,7 @@ fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> std::io::Result<
         if Instant::now() >= deadline {
             return Ok(false);
         }
-        std::thread::sleep(interval);
-        interval = (interval * 2).min(Duration::from_millis(25));
+        std::thread::sleep(POLL_INTERVAL);
     }
 }
 
