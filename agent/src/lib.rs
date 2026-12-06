@@ -21,11 +21,12 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustwright::{
-    ActionOptions, Browser, CancelToken, CloseOptions, ConnectOptions, ConsoleRecord, Dialog,
-    DialogKind, Error, EventReceiver, FailureMetadata, FileChooser, GotoOptions, LaunchOptions,
-    NavigationDetail, NavigationDetailReceiver, NavigationObservation, NetworkBody, NetworkRecord,
-    NetworkRecords, Page, PageEvent, ScreenshotOptions, SharedConsoleRecords, TargetLifecycleEvent,
-    TargetLifecycleReceiver, VideoOptions, VideoRecording, chromium,
+    ActionOptions, ActionabilityError, Browser, CancelToken, CloseOptions, ConnectOptions,
+    ConsoleRecord, Dialog, DialogKind, Error, EventReceiver, FailureMetadata, FileChooser,
+    GotoOptions, LaunchOptions, NavigationDetail, NavigationDetailReceiver, NavigationObservation,
+    NetworkBody, NetworkRecord, NetworkRecords, Page, PageEvent, ScreenshotOptions,
+    SharedConsoleRecords, TargetLifecycleEvent, TargetLifecycleReceiver, VideoOptions,
+    VideoRecording, chromium,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -49,6 +50,10 @@ pub struct ActorConfig {
     pub console_dedup: bool,
     pub net_note: bool,
     pub default_timeout: Duration,
+    /// Budget for one element action (click, hover, fill) to become actionable.
+    /// Kept below `default_timeout` so the engine's own error (not visible,
+    /// covered by X, disabled) reaches the caller instead of a bare timeout.
+    pub action_timeout: Duration,
     pub workspace: Option<PathBuf>,
 }
 
@@ -60,6 +65,7 @@ impl Default for ActorConfig {
             console_dedup: false,
             net_note: false,
             default_timeout: Duration::from_millis(DEFAULT_TOOL_TIMEOUT_MS),
+            action_timeout: Duration::from_millis(DEFAULT_ACTION_TIMEOUT_MS),
             workspace: None,
         }
     }
@@ -546,6 +552,9 @@ const SYNTHETIC_DROP_JS: &str = r#"async (input) => {
 }"#;
 const REMOTE_UNREACHABLE: &str = "remote CDP session unreachable — restart or reconfigure";
 const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_ACTION_TIMEOUT_MS: u64 = 10_000;
+const BROWSER_EXITED_HINT: &str = "The browser exited unexpectedly and was reset. Cookies, logins, tabs and element refs are gone. Call browser_navigate to continue.";
+const BROWSER_EXITED_MESSAGE: &str = "The browser exited unexpectedly and was reset before this call ran. Cookies, logins, tabs and element refs are gone. Call browser_navigate to continue.";
 const SENSITIVE_TRACKING_CLEANUP_GRACE_MS: u64 = 5_000;
 /// What a masked secret renders as, for every site that masks one.
 ///
@@ -814,6 +823,21 @@ pub enum BrowserError {
         metadata: FailureMetadata,
     },
     Message(String),
+}
+
+impl BrowserError {
+    /// Append an explanation to a message-carrying error; other variants keep
+    /// their own meaning (timeouts, cancellation) and are returned unchanged.
+    fn with_hint(self, hint: &str) -> Self {
+        match self {
+            Self::Message(message) => Self::Message(format!("{message}. {hint}")),
+            Self::Classified { message, metadata } => Self::Classified {
+                message: format!("{message}. {hint}"),
+                metadata,
+            },
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for BrowserError {
@@ -2705,6 +2729,97 @@ impl BrowserState {
         duration_millis(remaining.saturating_add(ENGINE_TIMEOUT_CUSHION)) as f64
     }
 
+    /// Engine budget for one element action. When the action budget is shorter
+    /// than what remains of the request, the engine gives up first and reports
+    /// *why* the element was not actionable. Otherwise it keeps the request
+    /// budget plus cushion, exactly as before.
+    fn action_engine_timeout(&self, remaining: Duration) -> f64 {
+        let cap = self.config.action_timeout;
+        if cap < remaining {
+            duration_millis(cap) as f64
+        } else {
+            Self::engine_timeout(remaining)
+        }
+    }
+
+    fn action_budget_capped(&self, remaining: Duration) -> bool {
+        self.config.action_timeout < remaining
+    }
+
+    /// Describe the element that sits on top of `selector`'s click point, e.g.
+    /// `<div#ov> "Accept cookies" (contains <button> "Accept cookies")`.
+    fn describe_cover(&self, selector: &str) -> Option<String> {
+        let page = self.page.as_ref()?.require_live().ok()?;
+        let selector = serde_json::to_string(selector).ok()?;
+        let expression = format!(
+            r#"(() => {{
+  const el = document.querySelector({selector});
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  const x = Math.min(Math.max(r.left + r.width / 2, 0), innerWidth - 1);
+  const y = Math.min(Math.max(r.top + r.height / 2, 0), innerHeight - 1);
+  let hit = document.elementFromPoint(x, y);
+  while (hit && hit.shadowRoot) {{
+    const n = hit.shadowRoot.elementFromPoint(x, y);
+    if (!n || n === hit) break;
+    hit = n;
+  }}
+  if (!hit || hit === el || el.contains(hit)) return null;
+  const clip = (t) => String(t || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+  const name = (n) => {{
+    const label = clip(n.getAttribute('aria-label') || n.innerText || n.getAttribute('title') || n.value);
+    const id = n.id ? '#' + n.id : '';
+    return '<' + n.tagName.toLowerCase() + id + '>' + (label ? ' "' + label + '"' : '');
+  }};
+  let out = name(hit);
+  const inner = hit.querySelector('button, a[href], [role=button], input[type=submit]');
+  if (inner) out += ' (contains ' + name(inner) + ')';
+  return out;
+}})()"#
+        );
+        match page.evaluate(&expression, None, ActionOptions::timeout(1_000.0)) {
+            Ok(Value::String(text)) if !text.is_empty() => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Error for a failed element action. A target covered by another element
+    /// names the cover; a capped action budget that ran out says so instead of
+    /// reporting the whole request deadline.
+    fn element_action_error(
+        &self,
+        context: &str,
+        selector: &str,
+        error: Error,
+        capped: bool,
+        request: &ActorRequest,
+    ) -> BrowserError {
+        if matches!(
+            error,
+            Error::Actionability(ActionabilityError::NotReceivingEvents)
+        ) && let Some(cover) = self.describe_cover(selector)
+        {
+            let context = format!(
+                "{context}: covered by {cover}. Call browser_snapshot, deal with that element first, then retry"
+            );
+            return self.operation_error(
+                &context,
+                error,
+                &request.cancellation,
+                request.timeout_ms,
+            );
+        }
+        if let Error::Timeout(ms) = error
+            && capped
+            && Self::remaining(request).is_ok()
+        {
+            return BrowserError::Message(format!(
+                "{context}: no result within {ms} ms; the page may still be loading or the element is not ready"
+            ));
+        }
+        self.operation_error(context, error, &request.cancellation, request.timeout_ms)
+    }
+
     fn navigate(&mut self, url: &str, request: &ActorRequest) -> TextResult {
         self.poll_events();
         self.current_refs.clear();
@@ -3564,8 +3679,10 @@ impl BrowserState {
         // worker so the actor can surface its existing modal subscription.
         let page = self.ensure_page(request)?.require_live()?.clone();
         let selector = selector.to_owned();
+        let probe_selector = selector.clone();
+        let capped = self.action_budget_capped(remaining);
         let cancellation = request.cancellation.engine.clone();
-        let options = ActionOptions::timeout(Self::engine_timeout(remaining));
+        let options = ActionOptions::timeout(self.action_engine_timeout(remaining));
         let (result_tx, result_rx) = sync_channel(1);
         thread::Builder::new()
             .name("rustwright-agent-click".to_owned())
@@ -3590,11 +3707,12 @@ impl BrowserState {
                     if self.has_pending_modal() {
                         return Ok(());
                     }
-                    return Err(self.operation_error(
+                    return Err(self.element_action_error(
                         &format!("click failed for {display}"),
+                        &probe_selector,
                         error,
-                        &request.cancellation,
-                        request.timeout_ms,
+                        capped,
+                        request,
                     ));
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -4401,19 +4519,22 @@ impl BrowserState {
             target,
             |state| {
                 let remaining = Self::remaining(request)?;
+                let capped = state.action_budget_capped(remaining);
+                let budget = state.action_engine_timeout(remaining);
                 state
                     .ensure_live_page(request)?
                     .hover_with_options_and_cancel(
                         &selector,
-                        ActionOptions::timeout(Self::engine_timeout(remaining)),
+                        ActionOptions::timeout(budget),
                         Some(&request.cancellation.engine),
                     )
                     .map_err(|error| {
-                        state.operation_error(
+                        state.element_action_error(
                             &format!("hover failed for {target}"),
+                            &selector,
                             error,
-                            &request.cancellation,
-                            request.timeout_ms,
+                            capped,
+                            request,
                         )
                     })
             },
@@ -5529,7 +5650,40 @@ impl BrowserState {
         Ok(BrowserOutput::Text(format_video_recording(&recording)))
     }
 
+    /// A locally launched browser whose CDP connection has ended (crashed or
+    /// killed). Remote browsers are not ours to restart.
+    fn browser_exited(&self) -> bool {
+        !self.remote
+            && self
+                .browser
+                .as_ref()
+                .is_some_and(|browser| !browser.is_connected())
+    }
+
+    /// Drop the dead browser so the next call launches a fresh one. The call
+    /// that discovers the crash still fails, loudly: cookies, logins, tabs and
+    /// refs did not survive, and the agent must not assume they did.
+    fn reset_exited_browser(&mut self) {
+        eprintln!("browser actor: browser exited unexpectedly; resetting");
+        self.close();
+        self.launch_failed = false;
+    }
+
     fn run(&mut self, request: &ActorRequest) -> BrowserResult {
+        if !matches!(request.op, BrowserOp::Close | BrowserOp::Status) && self.browser_exited() {
+            self.reset_exited_browser();
+            return Err(BrowserError::Message(BROWSER_EXITED_MESSAGE.to_owned()));
+        }
+        match self.run_op(request) {
+            Err(error) if self.browser_exited() => {
+                self.reset_exited_browser();
+                Err(error.with_hint(BROWSER_EXITED_HINT))
+            }
+            other => other,
+        }
+    }
+
+    fn run_op(&mut self, request: &ActorRequest) -> BrowserResult {
         self.response_shape = None;
         if !matches!(
             request.op,
@@ -14958,6 +15112,167 @@ mod tests {
         assert!(
             hovered.contains("Hover observed: true; trusted: true"),
             "{hovered}"
+        );
+    }
+
+    fn data_url(html: &str) -> String {
+        let mut url = String::from("data:text/html;charset=utf-8,");
+        for ch in html.chars() {
+            match ch {
+                '%' => url.push_str("%25"),
+                '#' => url.push_str("%23"),
+                ' ' => url.push_str("%20"),
+                '"' => url.push_str("%22"),
+                '<' => url.push_str("%3C"),
+                '>' => url.push_str("%3E"),
+                '\n' => {}
+                other => url.push(other),
+            }
+        }
+        url
+    }
+
+    async fn actor_with_action_timeout(action_timeout: Duration) -> Option<Arc<BrowserActor>> {
+        chromium().executable_path()?;
+        Some(Arc::new(
+            BrowserActor::spawn_with_config(ActorConfig {
+                action_timeout,
+                ..ActorConfig::default()
+            })
+            .expect("spawn browser actor"),
+        ))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn covered_click_names_the_cover_within_the_action_budget() {
+        let _guard = browser_test_lock().lock().await;
+        let Some(actor) = actor_with_action_timeout(Duration::from_millis(500)).await else {
+            return;
+        };
+        let page = data_url(
+            "<button>Under button</button>\
+             <div id=ov style='position:fixed;inset:0;background:#0008'>\
+             <button>Accept cookies</button></div>",
+        );
+        let snapshot = actor
+            .execute_with_timeout(
+                request_id(90_000),
+                BrowserOp::Navigate(page),
+                Duration::from_secs(20),
+            )
+            .await
+            .expect("navigate to covered fixture");
+        let target = snapshot_ref(output_text(&snapshot), "button", "Under button");
+        let started = Instant::now();
+        let error = actor
+            .execute_with_timeout(
+                request_id(90_001),
+                BrowserOp::Click {
+                    target,
+                    double_click: false,
+                },
+                Duration::from_secs(30),
+            )
+            .await
+            .expect_err("a covered button must not be clicked");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let message = error.to_string();
+        assert!(!matches!(error, BrowserError::Timeout(_)), "{message}");
+        assert!(message.contains("covered by"), "{message}");
+        assert!(message.contains("Accept cookies"), "{message}");
+        assert!(message.contains("browser_snapshot"), "{message}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn killed_browser_is_reported_then_reset_for_the_next_call() {
+        let _guard = browser_test_lock().lock().await;
+        let Some(actor) = actor().await else {
+            return;
+        };
+        let page = data_url("<button>Hello</button>");
+        let snapshot = actor
+            .execute_with_timeout(
+                request_id(91_000),
+                BrowserOp::Navigate(page.clone()),
+                Duration::from_secs(20),
+            )
+            .await
+            .expect("navigate before the crash");
+        let target = snapshot_ref(output_text(&snapshot), "button", "Hello");
+
+        // Kill the Chromium browser process this test process launched.
+        let me = std::process::id();
+        let mut killed = 0;
+        for entry in std::fs::read_dir("/proc").expect("read /proc").flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let ppid = stat
+                .rsplit(')')
+                .next()
+                .and_then(|rest| rest.split_whitespace().nth(1))
+                .and_then(|p| p.parse::<u32>().ok());
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let cmdline = String::from_utf8_lossy(&cmdline);
+            if ppid == Some(me)
+                && cmdline.contains("--remote-debugging")
+                && !cmdline.contains("--type=")
+            {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                killed += 1;
+            }
+        }
+        assert_eq!(killed, 1, "expected to kill exactly one browser");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let error = actor
+            .execute_with_timeout(
+                request_id(91_001),
+                BrowserOp::Click {
+                    target,
+                    double_click: false,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect_err("a dead browser cannot click");
+        assert!(error.to_string().contains("exited unexpectedly"), "{error}");
+
+        let recovered = actor
+            .execute_with_timeout(
+                request_id(91_002),
+                BrowserOp::Navigate(page),
+                Duration::from_secs(20),
+            )
+            .await
+            .expect("the next navigate relaunches the browser");
+        assert!(
+            output_text(&recovered).contains("Hello"),
+            "{}",
+            output_text(&recovered)
+        );
+    }
+
+    #[test]
+    fn browser_error_hint_extends_messages_and_keeps_timeouts_intact() {
+        assert_eq!(
+            BrowserError::Message("closed".into()).with_hint("reset"),
+            BrowserError::Message("closed. reset".into())
+        );
+        assert_eq!(
+            BrowserError::Timeout(5).with_hint("reset"),
+            BrowserError::Timeout(5)
         );
     }
 
