@@ -221,7 +221,11 @@
       const style = styleOf(el);
       if (style.display === 'none' || style.visibility === 'hidden') continue;
       const rect = el.getBoundingClientRect();
-      if (!(rect.width > 0 || rect.height > 0 || tag === 'OPTION')) continue;
+      // `display: contents` has no box of its own but its children render, so
+      // an empty rect there must not drop the subtree (MDN wraps its whole
+      // article in <main style="display: contents">).
+      const boxless = style.display === 'contents';
+      if (!(rect.width > 0 || rect.height > 0 || tag === 'OPTION' || boxless)) continue;
       const role = roleOf(el);
       const name = nameOf(el);
       // Marker precedence is semantic role, then explicit DOM markers, then
