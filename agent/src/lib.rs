@@ -15268,6 +15268,49 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn click_that_opens_popups_keeps_the_opener_usable() {
+        let _guard = browser_test_lock().lock().await;
+        let Some(actor) = actor().await else {
+            return;
+        };
+        // Chromium holds each popup until a debugger resumes it. Before the engine
+        // resumed every new page itself, the click that opened the first popup failed
+        // after the action budget and the opener stopped answering.
+        let page = data_url(
+            "<button onclick=\"window.open('about:blank','_blank');\
+             document.getElementById('s').textContent='one'\">Open one</button>\
+             <button onclick=\"window.open('about:blank','_blank');\
+             document.getElementById('s').textContent+=' two'\">Open two</button>\
+             <button onclick=\"document.getElementById('s').textContent+=' alive'\">Alive</button>\
+             <p id=s>start</p>",
+        );
+        let mut snapshot = actor
+            .execute_with_timeout(
+                request_id(94_000),
+                BrowserOp::Navigate(page),
+                Duration::from_secs(20),
+            )
+            .await
+            .expect("navigate to the popup fixture");
+        for (index, label) in ["Open one", "Open two", "Alive"].into_iter().enumerate() {
+            let target = snapshot_ref(output_text(&snapshot), "button", label);
+            snapshot = actor
+                .execute_with_timeout(
+                    request_id(94_001 + index as i64),
+                    BrowserOp::Click {
+                        target,
+                        double_click: false,
+                    },
+                    Duration::from_secs(8),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("click {label}: {error:?}"));
+        }
+        let text = output_text(&snapshot);
+        assert!(text.contains("one two alive"), "{text}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn killed_browser_is_reported_then_reset_for_the_next_call() {
         let _guard = browser_test_lock().lock().await;
         let Some(actor) = actor().await else {
