@@ -29141,22 +29141,13 @@ impl BrowserInner {
 
         let mut cleanup_error = None;
         if let Some(mut child) = self.process.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut exited = false;
-            while Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        exited = true;
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        cleanup_error = Some(error);
-                        break;
-                    }
+            let exited = match wait_for_child_exit(&mut child, Duration::from_secs(3)) {
+                Ok(exited) => exited,
+                Err(error) => {
+                    cleanup_error = Some(error);
+                    false
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            };
             if !exited {
                 let _ = child.kill();
                 let _ = process_guard::wait_and_unregister(&mut child);
@@ -29434,6 +29425,24 @@ impl Drop for BrowserInner {
     }
 }
 
+/// Wait for a child process to exit, polling quickly at first. Chromium
+/// normally exits within a few milliseconds of `Browser.close`; a fixed 50 ms
+/// poll made every close a multiple of 50 ms.
+fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    let mut interval = Duration::from_millis(1);
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(interval);
+        interval = (interval * 2).min(Duration::from_millis(25));
+    }
+}
+
 async fn close_browser_cleanup(browser: Arc<BrowserInner>) -> RwResult<()> {
     if browser.process.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some() {
         let client = Arc::clone(&browser.client);
@@ -29448,22 +29457,13 @@ async fn close_browser_cleanup(browser: Arc<BrowserInner>) -> RwResult<()> {
     tokio::task::spawn_blocking(move || -> RwResult<()> {
         let mut cleanup_error = None;
         if let Some(mut child) = browser.process.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut exited = false;
-            while Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        exited = true;
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        cleanup_error = Some(error);
-                        break;
-                    }
+            let exited = match wait_for_child_exit(&mut child, Duration::from_secs(3)) {
+                Ok(exited) => exited,
+                Err(error) => {
+                    cleanup_error = Some(error);
+                    false
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            };
             if !exited {
                 let _ = child.kill();
                 let _ = process_guard::wait_and_unregister(&mut child);
