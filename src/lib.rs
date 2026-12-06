@@ -18294,7 +18294,17 @@ return this.dataset.mainWorldOverride === "observed";
                                     // and file-chooser setup replies are still withheld. Let setup
                                     // advance only now, then keep its stealth reply withheld too.
                                     harness.reply(&file_chooser, json!({}));
-                                    let command = harness.next_command("Browser.getVersion").await;
+                                    // A plain click queues its move, press and release together,
+                                    // so the rest of the mouse sequence precedes the stealth setup.
+                                    let command = loop {
+                                        let next = harness.next_command_any().await;
+                                        if next["method"] == "Browser.getVersion" {
+                                            break next;
+                                        }
+                                        assert_eq!(next["method"], "Input.dispatchMouseEvent");
+                                        writes.push(next.clone());
+                                        harness.reply(&next, json!({}));
+                                    };
                                     writes.push(command.clone());
                                     stealth = Some(command);
                                 }
@@ -34238,6 +34248,76 @@ async fn dispatch_mouse_click_sequence_in_session(
     deadline: OperationDeadline,
 ) -> RwResult<()> {
     let steps = step_count.max(1);
+    // A single click with no delay is the common case. Chromium holds a lone
+    // `mouseMoved` until the next frame, but flushes it as soon as the press
+    // behind it arrives. Awaiting each acknowledgement before sending the next
+    // event therefore cost about one frame (~12 ms); queueing move, press and
+    // release in order and awaiting the three acknowledgements together does not.
+    // `enqueue` assigns each command its place in the write order before any
+    // await, so the events still reach Chromium as move, press, release.
+    if delay_ms == 0.0 && click_count == 1 && steps == 1 {
+        let moved = client.enqueue(
+            "Input.dispatchMouseEvent",
+            mouse_event_payload(
+                "mouseMoved",
+                target_x,
+                target_y,
+                "none",
+                initial_buttons,
+                0,
+                modifiers,
+            ),
+            Some(session_id),
+            deadline.remaining()?,
+        )?;
+        let pressed = client.enqueue(
+            "Input.dispatchMouseEvent",
+            mouse_event_payload(
+                "mousePressed",
+                target_x,
+                target_y,
+                button,
+                initial_buttons | button_mask,
+                1,
+                modifiers,
+            ),
+            Some(session_id),
+            deadline.remaining()?,
+        );
+        // As in the sequential path, a release always follows the press, with
+        // its own cleanup budget, even when the press result is ambiguous.
+        let released = client.enqueue(
+            "Input.dispatchMouseEvent",
+            mouse_event_payload(
+                "mouseReleased",
+                target_x,
+                target_y,
+                button,
+                initial_buttons & !button_mask,
+                1,
+                modifiers,
+            ),
+            Some(session_id),
+            RELEASE_CLEANUP_TIMEOUT,
+        );
+        let (moved, pressed, released) = tokio::join!(
+            moved.wait(),
+            async {
+                match pressed {
+                    Ok(command) => command.wait().await,
+                    Err(error) => Err(error),
+                }
+            },
+            async {
+                match released {
+                    Ok(command) => command.wait().await.map(|_| ()),
+                    Err(error) => Err(error),
+                }
+            },
+        );
+        moved?;
+        return committed_click_dispatch_result(pressed, Ok(()), released);
+    }
     for index in 1..=steps {
         let fraction = index as f64 / steps as f64;
         let x = start_x + (target_x - start_x) * fraction;

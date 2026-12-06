@@ -15226,6 +15226,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn click_delivers_move_press_release_in_order_exactly_once() {
+        let _guard = browser_test_lock().lock().await;
+        let Some(actor) = actor().await else {
+            return;
+        };
+        // The click queues mouseMoved, mousePressed and mouseReleased together;
+        // the page must still see them in that order, once each.
+        let page = data_url(
+            "<button id=b>Go</button><p id=out>none</p>\
+             <script>const log=[];const b=document.getElementById('b');\
+             for (const t of ['mousemove','mousedown','mouseup','click']) \
+             b.addEventListener(t,()=>{log.push(t);\
+             document.getElementById('out').textContent=log.join(',')});</script>",
+        );
+        let snapshot = actor
+            .execute_with_timeout(
+                request_id(93_000),
+                BrowserOp::Navigate(page),
+                Duration::from_secs(20),
+            )
+            .await
+            .expect("navigate to the event-order fixture");
+        let target = snapshot_ref(output_text(&snapshot), "button", "Go");
+        let clicked = actor
+            .execute_with_timeout(
+                request_id(93_001),
+                BrowserOp::Click {
+                    target,
+                    double_click: false,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("click the button");
+        let text = output_text(&clicked);
+        assert!(
+            text.contains("mousemove,mousedown,mouseup,click") && !text.contains("click,"),
+            "events must arrive once each, in order: {text}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn killed_browser_is_reported_then_reset_for_the_next_call() {
         let _guard = browser_test_lock().lock().await;
         let Some(actor) = actor().await else {
