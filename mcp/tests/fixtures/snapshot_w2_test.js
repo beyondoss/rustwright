@@ -467,10 +467,13 @@ function runProduction(renderer, body, extra = {}) {
   excluded.setAttribute('aria-hidden', 'true');
   const second = runDocument(snapshot, fixtureDocument, { startRef: first.nextRef });
   assert.equal(excluded.getAttribute('data-rustwright-ref'), null);
-  assert.equal(survivor.getAttribute('data-rustwright-ref'), 'e3');
-  assert.equal(second.nextRef, 4);
+  // A ref names an element: the survivor keeps its number, nothing is minted,
+  // and the page reports the kept number as a span.
+  assert.equal(survivor.getAttribute('data-rustwright-ref'), 'e2');
+  assert.equal(second.nextRef, 3);
+  assert.deepEqual(second.reusedRefs, [[2, 3]]);
 
-  const targetSelector = '[data-rustwright-ref="e3"]';
+  const targetSelector = '[data-rustwright-ref="e2"]';
   fixtureDocument.missingSelectors.add(targetSelector);
   const missing = runDocument(snapshot, fixtureDocument, {
     startRef: second.nextRef,
@@ -479,6 +482,36 @@ function runProduction(renderer, body, extra = {}) {
   assert.equal(missing.outline, '- (snapshot target is no longer available)');
   assert.equal(missing.nextRef, second.nextRef);
   assert.equal(survivor.getAttribute('data-rustwright-ref'), null);
+}
+
+// A ref follows the element only while its role and name are unchanged: a
+// relabelled element is a different target and gets a fresh number, and a node
+// the page cloned (attribute and all) cannot share its original's number.
+{
+  const keep = el('button', { 'aria-label': 'Keep' });
+  const relabel = el('button', { 'aria-label': 'Before' });
+  const fixtureDocument = new Document(el('body', {}, [keep, relabel]));
+  const first = runDocument(snapshot, fixtureDocument);
+  assert.equal(first.nextRef, 3);
+  assert.deepEqual(first.reusedRefs, []);
+  relabel.setAttribute('aria-label', 'After');
+  const second = runDocument(snapshot, fixtureDocument, { startRef: first.nextRef });
+  assert.equal(keep.getAttribute('data-rustwright-ref'), 'e1');
+  assert.equal(relabel.getAttribute('data-rustwright-ref'), 'e3');
+  assert.equal(second.nextRef, 4);
+  assert.deepEqual(second.reusedRefs, [[1, 2]]);
+  assert.match(second.outline, /button "After" \[ref=e3\]/);
+
+  const original = el('button', { 'aria-label': 'Original' });
+  const cloneDocument = new Document(el('body', {}, [original]));
+  const firstClone = runDocument(snapshot, cloneDocument);
+  const copy = el('button', { 'aria-label': 'Original' });
+  copy.setAttribute('data-rustwright-ref', original.getAttribute('data-rustwright-ref'));
+  cloneDocument.body.append(copy);
+  const secondClone = runDocument(snapshot, cloneDocument, { startRef: firstClone.nextRef });
+  assert.equal(original.getAttribute('data-rustwright-ref'), 'e1');
+  assert.equal(copy.getAttribute('data-rustwright-ref'), 'e2');
+  assert.equal(secondClone.nextRef, 3);
 }
 
 // Invalid regex syntax and other page-side RegExp throws happen before old DOM
@@ -631,7 +664,9 @@ function runProduction(renderer, body, extra = {}) {
   assert.equal(JSON.stringify(found).includes(secret), false);
   const rendered = runDocument(snapshot, fixtureDocument, { startRef: found.nextRef });
   assert.equal(JSON.stringify(rendered).includes(secret), false);
-  assert.match(rendered.outline, /textbox \[value=MASKED\] \[ref=e2\]/);
+  // The find pass already gave this textbox e1; the same role and name keeps it.
+  assert.match(rendered.outline, /textbox \[value=MASKED\] \[ref=e1\]/);
+  assert.deepEqual(rendered.reusedRefs, [[1, 2]]);
 
   const href = `https://example.invalid/${'x'.repeat(400)}`;
   const exactUrl = run(snapshot, el('body', {}, [el('a', { href }, ['Long URL'])]));
