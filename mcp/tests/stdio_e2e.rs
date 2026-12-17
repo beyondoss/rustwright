@@ -1244,14 +1244,28 @@ fn snapshot_ref_numbers(snapshot: &str) -> Vec<u64> {
     refs
 }
 
-fn assert_refs_strictly_increase(snapshots: &[&str]) {
-    let mut previous = 0;
-    let mut seen = HashSet::new();
+/// A ref names one element for as long as it is valid: across snapshots the
+/// same number never moves to an element with a different role or name.
+fn assert_refs_name_one_element(snapshots: &[&str]) {
+    let mut owners: HashMap<String, String> = HashMap::new();
     for snapshot in snapshots {
-        for reference in snapshot_ref_numbers(snapshot) {
-            assert!(reference > previous, "refs must increase across snapshots");
-            assert!(seen.insert(reference), "ref e{reference} was reused");
-            previous = reference;
+        for line in snapshot.lines() {
+            let Some(at) = line.find("[ref=") else {
+                continue;
+            };
+            let reference = line[at + 5..].split(']').next().expect("ref end").to_owned();
+            let owner = line[..at]
+                .trim_start_matches(|c: char| c == ' ' || c == '-')
+                .split(" [")
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(previous) = owners.insert(reference.clone(), owner.clone()) {
+                assert_eq!(
+                    previous, owner,
+                    "ref {reference} moved to a different element"
+                );
+            }
         }
     }
 }
@@ -1571,15 +1585,17 @@ fn real_stdio_snapshot_click_monotonic_refs_and_clean_shutdown() {
     assert!(snapshot_text.contains("Activate feature"));
     assert_password_is_masked(&snapshot_text);
 
-    let stale_target = button_ref(&navigate_text, "Activate feature");
+    // An unchanged element keeps its ref across snapshots, so the ref from the
+    // navigate result still clicks it; a ref that was never issued is stale.
+    let target = button_ref(&navigate_text, "Activate feature");
+    assert_eq!(target, button_ref(&snapshot_text, "Activate feature"));
     server.send(json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
-        "params":{"name":"browser_click","arguments":{"target":stale_target}}
+        "params":{"name":"browser_click","arguments":{"target":"e999999"}}
     }));
     let stale = server.receive();
     assert!(error_result_text(&stale).contains("unknown or stale ref"));
 
-    let target = button_ref(&snapshot_text, "Activate feature");
     server.send(json!({
         "jsonrpc":"2.0","id":6,"method":"tools/call",
         "params":{"name":"browser_click","arguments":{"target":target}}
@@ -1589,7 +1605,7 @@ fn real_stdio_snapshot_click_monotonic_refs_and_clean_shutdown() {
     assert!(clicked_text.contains("Clicked button"));
     assert!(clicked_text.contains("Clicked successfully"));
     assert_password_is_masked(&clicked_text);
-    assert_refs_strictly_increase(&[&navigate_text, &snapshot_text, &clicked_text]);
+    assert_refs_name_one_element(&[&navigate_text, &snapshot_text, &clicked_text]);
 
     let browser_processes = descendants(server.child.id());
     assert!(
@@ -3749,7 +3765,7 @@ fn real_stdio_scrolls_viewport_and_target_returns_snapshots_and_invalidates_refs
         "jsonrpc":"2.0","id":35,"method":"tools/call",
         "params":{
             "name":"browser_scroll",
-            "arguments":{"target":far_target}
+            "arguments":{"target":"e999999"}
         }
     }));
     let stale = server.receive();
@@ -3759,7 +3775,7 @@ fn real_stdio_scrolls_viewport_and_target_returns_snapshots_and_invalidates_refs
         error_result_text(&stale)
     );
 
-    assert_refs_strictly_increase(&[
+    assert_refs_name_one_element(&[
         &initial_snapshot,
         &down_snapshot,
         &target_snapshot,

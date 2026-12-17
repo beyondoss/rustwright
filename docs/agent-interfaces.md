@@ -45,7 +45,10 @@ or pixels:
 - button "Sign in" [ref=e3]
 ```
 
-Refs are session-scoped and never reused. Resolving a stale ref fails instead of
-silently targeting a different element. Ref resolution is best-effort for
+Refs are session-scoped and a number is never given to a different element. A ref
+names an element: it stays valid across actions and later snapshots while that
+element is still on the page with the same role and name, so several actions can
+use one snapshot. A removed or relabelled element gets a new ref and its old one
+fails instead of silently targeting a different element. Ref resolution is best-effort for
 cooperative pages, not a security boundary. Snapshots include page values but
 mask password fields.

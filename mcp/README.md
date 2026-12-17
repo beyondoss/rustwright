@@ -88,8 +88,9 @@ accessibility snapshot of the page.
 | `browser_record_video` | Start or stop a page recording. Returns a WebM path on stop. |
 | `browser_close` | Close the browser; the next browser operation starts a fresh session. |
 
-Refs are session-scoped and never reused, so a stale ref can never silently
-point at a different element; snapshots include page values but mask password
+Refs are session-scoped. A ref stays valid while its element keeps its role and
+name, so one snapshot can drive several actions; a removed or relabelled element
+gets a new ref, so a stale ref can never silently point at a different element; snapshots include page values but mask password
 fields. Operations that encounter a JavaScript modal return promptly with the
 pending dialog details and defer further page work until
 `browser_handle_dialog` resolves it.

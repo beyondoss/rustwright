@@ -310,12 +310,40 @@
       nextRef: startRef,
     };
   }
+  const rangesOf = (numbers) => {
+    // [start, end) pairs over the sorted numbers, so a re-snapshot of a heavy
+    // page reports a handful of spans rather than one entry per element.
+    const sorted = numbers.slice().sort((a, b) => a - b);
+    const ranges = [];
+    for (const number of sorted) {
+      const last = ranges[ranges.length - 1];
+      if (last && last[1] === number) last[1] = number + 1;
+      else ranges.push([number, number + 1]);
+    }
+    return ranges;
+  };
   const constructed = construct();
 
   // Phase 2: assign current refs only to the masked, constructed subset.
   // Refs are assigned contiguously from refCounter, so the actor derives the
   // valid set from nextRef; shipping an array of every ref would serialize,
   // parse and copy one string per element for no information.
+  //
+  // A ref names an element, not a snapshot: an element that was given a ref by
+  // an earlier snapshot keeps it while its role and accessible name are
+  // unchanged, so an agent can issue several actions from one snapshot. A node
+  // whose role or name changed is a different target (a recycled list row, a
+  // relabelled button) and gets a fresh number, as does a duplicate left by a
+  // page cloning a marked node. The registry is keyed by element in a
+  // Symbol-keyed WeakMap, so it dies with the document and adds no attribute.
+  const registryKey = Symbol.for('rustwright.refs');
+  let registry = globalThis[registryKey];
+  if (!(registry instanceof WeakMap)) {
+    registry = new WeakMap();
+    globalThis[registryKey] = registry;
+  }
+  const taken = new Set();
+  const reused = [];
   let refCounter = startRef;
   const nodes = [];
   const assignment = constructed.roots.slice().reverse();
@@ -323,8 +351,20 @@
     const node = assignment.pop();
     nodes.push(node);
     if (node.marker !== null) {
-      const ref = `e${refCounter}`;
-      refCounter += 1;
+      const fingerprint = `${node.role}\u0000${node.name}`;
+      const known = registry.get(node.el);
+      let number;
+      if (known && known.fingerprint === fingerprint && known.number < startRef
+          && !taken.has(known.number)) {
+        number = known.number;
+        reused.push(number);
+      } else {
+        number = refCounter;
+        refCounter += 1;
+        registry.set(node.el, { number, fingerprint });
+      }
+      taken.add(number);
+      const ref = `e${number}`;
       node.ref = ref;
       node.el.setAttribute('data-rustwright-ref', ref);
     }
@@ -374,6 +414,7 @@
         incomplete: constructed.incomplete, reason: constructed.reason,
       },
       nextRef: refCounter,
+      reusedRefs: rangesOf(reused),
     };
   }
 
@@ -455,5 +496,6 @@
     units: lines,
     rendererIncomplete,
     nextRef: refCounter,
+    reusedRefs: rangesOf(reused),
   };
 }

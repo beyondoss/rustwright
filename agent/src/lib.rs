@@ -3341,9 +3341,26 @@ impl BrowserState {
                 "snapshot ref counter regressed from {start_ref} to {next_ref}"
             )));
         }
-        // The page assigns refs contiguously from the session counter, so the
-        // set is the span it reports and nothing per-ref is materialized.
-        self.current_refs.assign(start_ref, next_ref);
+        // The page assigns new refs contiguously from the session counter and
+        // reports the refs it kept from earlier snapshots as spans, so nothing
+        // per-ref is materialized.
+        let reused = value
+            .get("reusedRefs")
+            .and_then(Value::as_array)
+            .map(|spans| {
+                spans
+                    .iter()
+                    .filter_map(|span| {
+                        let pair = span.as_array()?;
+                        let (start, end) = (pair.first()?.as_u64()?, pair.get(1)?.as_u64()?);
+                        // Only refs an earlier snapshot issued can be kept.
+                        (start < end && end <= start_ref).then_some(start..end)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.current_refs
+            .assign_with_reused(start_ref, next_ref, reused);
         self.next_ref = next_ref;
         Ok(())
     }
@@ -6070,19 +6087,31 @@ fn format_video_recording(recording: &VideoRecording) -> String {
 /// of it, exactly as the old per-ref set was retained.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CurrentRefs {
-    /// `e{start}` through `e{next}` exclusive, as assigned by the last snapshot.
+    /// `e{start}` through `e{next}` exclusive, as freshly assigned by the last snapshot.
     span: Range<u64>,
+    /// Refs the last snapshot kept from earlier ones because the element and its
+    /// role and name were unchanged, as `[start, end)` spans. A ref names an
+    /// element, so it stays valid across actions while that element is unchanged.
+    reused: Vec<Range<u64>>,
     visible: Option<HashSet<u64>>,
 }
 
 impl CurrentRefs {
     fn clear(&mut self) {
         self.span = 0..0;
+        self.reused.clear();
         self.visible = None;
     }
 
     fn assign(&mut self, start: u64, next: u64) {
         self.span = start..next;
+        self.reused.clear();
+        self.visible = None;
+    }
+
+    fn assign_with_reused(&mut self, start: u64, next: u64, reused: Vec<Range<u64>>) {
+        self.span = start..next;
+        self.reused = reused;
         self.visible = None;
     }
 
@@ -6096,7 +6125,10 @@ impl CurrentRefs {
         };
         match &self.visible {
             Some(visible) => visible.contains(&number),
-            None => self.span.contains(&number),
+            None => {
+                self.span.contains(&number)
+                    || self.reused.iter().any(|range| range.contains(&number))
+            }
         }
     }
 }
@@ -10087,6 +10119,7 @@ mod tests {
                 state.current_refs,
                 CurrentRefs {
                     span: 1..3,
+                    reused: Vec::new(),
                     visible: None,
                 }
             );
@@ -15308,6 +15341,100 @@ mod tests {
         }
         let text = output_text(&snapshot);
         assert!(text.contains("one two alive"), "{text}");
+    }
+
+    #[test]
+    fn current_refs_keep_reused_spans_and_drop_them_on_clear() {
+        let mut refs = CurrentRefs::default();
+        refs.assign_with_reused(10, 12, vec![3..5, 7..8]);
+        for live in ["e3", "e4", "e7", "e10", "e11"] {
+            assert!(refs.contains(live), "{live} must be live");
+        }
+        for stale in ["e1", "e5", "e6", "e8", "e9", "e12", "e03"] {
+            assert!(!refs.contains(stale), "{stale} must be stale");
+        }
+        refs.clear();
+        assert!(!refs.contains("e3") && !refs.contains("e10"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refs_survive_actions_until_the_element_changes() {
+        let _guard = browser_test_lock().lock().await;
+        if chromium().executable_path().is_none() {
+            return;
+        }
+        let actor = BrowserActor::spawn_with_config(ActorConfig {
+            distill: true,
+            ..ActorConfig::default()
+        })
+        .expect("spawn distilled actor");
+        let page = data_url(
+            "<input aria-label=\"Name\"><input aria-label=\"Email\">\
+             <button onclick=\"document.getElementById('s').textContent+=' saved'\">Save</button>\
+             <button id=t onclick=\"this.textContent='Done'\">Toggle</button>\
+             <button id=r onclick=\"this.remove()\">Remove</button><p id=s>start</p>",
+        );
+        let run = |id: i64, op: BrowserOp| {
+            let actor = &actor;
+            async move {
+                actor
+                    .execute_with_timeout(request_id(id), op, Duration::from_secs(10))
+                    .await
+            }
+        };
+        // The distilled outline renders a button's own text on the following line.
+        let button_ref = |snapshot: &str, label: &str| -> String {
+            let lines = snapshot.lines().collect::<Vec<_>>();
+            let at = lines
+                .windows(2)
+                .position(|pair| {
+                    pair[0].contains("- button") && pair[1].trim() == format!("- text: {label}")
+                })
+                .unwrap_or_else(|| panic!("button {label:?} missing from snapshot:\n{snapshot}"));
+            let line = lines[at];
+            let start = line.find("[ref=").expect("ref start") + 5;
+            line[start..start + line[start..].find(']').expect("ref end")].to_owned()
+        };
+        let first = run(95_000, BrowserOp::Navigate(page)).await.expect("navigate");
+        let first = output_text(&first).to_owned();
+        let name = snapshot_ref(&first, "textbox", "Name");
+        let email = snapshot_ref(&first, "textbox", "Email");
+        let save = button_ref(&first, "Save");
+        let toggle = button_ref(&first, "Toggle");
+        let remove = button_ref(&first, "Remove");
+        let type_into = |target: &str, text: &str| BrowserOp::Type {
+            target: target.to_owned(),
+            text: text.to_owned(),
+            submit: false,
+            slowly: false,
+            clear: true,
+        };
+        let click = |target: &str| BrowserOp::Click {
+            target: target.to_owned(),
+            double_click: false,
+        };
+
+        // Every ref from the first snapshot is still good after earlier actions.
+        let after = run(95_001, type_into(&name, "Ada")).await.expect("type name");
+        assert_eq!(snapshot_ref(output_text(&after), "textbox", "Name"), name);
+        run(95_002, type_into(&email, "ada@example.com"))
+            .await
+            .expect("type into a ref issued before the previous action");
+        let saved = run(95_003, click(&save)).await.expect("click save");
+        assert!(output_text(&saved).contains("start saved"), "{}", output_text(&saved));
+
+        // A relabelled element is a different target: its old ref is stale and the
+        // new snapshot hands out a fresh one.
+        let toggled = run(95_004, click(&toggle)).await.expect("toggle");
+        let fresh = button_ref(output_text(&toggled), "Done");
+        assert_ne!(fresh, toggle);
+        let stale = run(95_005, click(&toggle)).await.expect_err("relabelled ref is stale");
+        assert!(format!("{stale:?}").contains("stale ref"), "{stale:?}");
+
+        // A removed element's ref is stale too.
+        run(95_006, click(&remove)).await.expect("remove");
+        let gone = run(95_007, click(&remove)).await.expect_err("removed ref is stale");
+        assert!(format!("{gone:?}").contains("stale ref"), "{gone:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]
